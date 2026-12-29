@@ -30,10 +30,9 @@ PACKAGING_LIBRARY_PATH=""
 ANDROID_TOOLS_ABI=""
 APPIMAGE_FORMAT="${MOCKTAIL_APPIMAGE_FORMAT:-classic}"
 
-readonly -a PROJECT_ARTIFACTS=(
+PROJECT_ARTIFACTS=(
   mocktail
   mocktail_updater
-  mocktail_failure_dialog
   mocktail_webview_helper
   mocktail_cookie_helper
   libmocktail_audio_sdl.so
@@ -253,6 +252,9 @@ ValidateElfLibc() {
 
 ValidateArtifacts() {
   local artifact path architecture interpreter
+  if [[ -f "${BUILD_DIR}/mocktail_failure_dialog" ]]; then
+    PROJECT_ARTIFACTS+=(mocktail_failure_dialog)
+  fi
   for artifact in "${PROJECT_ARTIFACTS[@]}"; do
     path="${BUILD_DIR}/${artifact}"
     [[ -f "${path}" && ! -L "${path}" ]] ||
@@ -759,8 +761,11 @@ PatchRuntimePaths() {
     \( -perm -0100 -o -name '*.so' -o -name '*.so.*' \) -print0)
   patchelf --set-rpath '$ORIGIN:$ORIGIN/../lib' \
     "${STAGING}/mocktail/bin/mocktail" \
-    "${STAGING}/mocktail/bin/mocktail_failure_dialog" \
     "${STAGING}/mocktail/bin/mocktail_webview_helper"
+  if [[ -f "${STAGING}/mocktail/bin/mocktail_failure_dialog" ]]; then
+    patchelf --set-rpath '$ORIGIN:$ORIGIN/../lib' \
+      "${STAGING}/mocktail/bin/mocktail_failure_dialog"
+  fi
 }
 
 WriteBundleChecksums() {

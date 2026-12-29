@@ -74,7 +74,6 @@ AnyLinuxVerifyInstalled() {
   local entry
   for entry in /usr/bin/mocktail \
       /usr/lib/mocktail/mocktail_updater \
-      /usr/lib/mocktail/mocktail_failure_dialog \
       /usr/lib/mocktail/mocktail_webview_helper \
       /usr/lib/mocktail/mocktail_cookie_helper; do
     [[ -x "${entry}" ]] || AnyLinuxDie "missing installed executable: ${entry}"
@@ -101,7 +100,7 @@ AnyLinuxVerifyAppDir() {
   [[ ! -e "${app_dir}/usr" ]] || AnyLinuxDie "unexpected usr prefix in AppDir"
   [[ ! -e "${app_dir}/share/mocktail-bundle" ]] ||
     AnyLinuxDie "a portable bundle was embedded in AppDir"
-  for entry in mocktail mocktail_updater mocktail_failure_dialog \
+  for entry in mocktail mocktail_updater \
       mocktail_webview_helper mocktail_cookie_helper; do
     [[ -x "${app_dir}/bin/${entry}" ]] ||
       AnyLinuxDie "quick-sharun did not deploy ${entry}"
@@ -191,11 +190,15 @@ EOF
     )
   fi
 
+  local -a dialog=()
+  if [[ -x /usr/lib/mocktail/mocktail_failure_dialog ]]; then
+    dialog=(/usr/lib/mocktail/mocktail_failure_dialog)
+  fi
   printf '[anylinux] deploying the native /usr installation\n' >&2
   env "${deployment_environment[@]}" "${ANYLINUX_TOOL}" \
     /usr/bin/mocktail \
     /usr/lib/mocktail/mocktail_webview_helper \
-    /usr/lib/mocktail/mocktail_failure_dialog \
+    "${dialog[@]}" \
     /usr/lib/mocktail/mocktail_updater \
     /usr/lib/mocktail /usr/share/mocktail /usr/bin/bash \
     /usr/lib/mocktail/mocktail_cookie_helper

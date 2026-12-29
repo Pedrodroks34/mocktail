@@ -19,7 +19,6 @@
   glib-networking,
   gtk4,
   hicolor-icon-theme,
-  libadwaita,
   elfutils,
   libglvnd,
   libplacebo,
@@ -90,7 +89,6 @@ stdenv.mkDerivation (finalAttrs: {
     glib-networking
     gtk4
     hicolor-icon-theme
-    libadwaita
     elfutils
     libglvnd
     libplacebo

@@ -9,6 +9,7 @@
 
 #include <cerrno>
 #include <filesystem>
+#include <iostream>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -196,11 +197,14 @@ bool ShowFailureDialog(const Environment& environment,
 
 bool ShowWarningDialog(const Environment& environment,
                        std::string_view message) {
-  if (!FailureDialogsEnabled(environment)) {
-    return false;
+  if (FailureDialogsEnabled(environment)) {
+    const std::filesystem::path helper = DialogHelper(environment);
+    if (!helper.empty() && SpawnOneShot(helper, "--warning", message)) {
+      return true;
+    }
   }
-  const std::filesystem::path helper = DialogHelper(environment);
-  return !helper.empty() && SpawnOneShot(helper, "--warning", message);
+  std::cerr << "[WARNING] " << message << '\n';
+  return false;
 }
 
 FailureDialogMonitor::FailureDialogMonitor(int socket, int helper_pid)

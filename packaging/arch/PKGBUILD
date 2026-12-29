@@ -12,7 +12,6 @@ depends=(
   'curl'
   'fontconfig'
   'gtk4'
-  'libadwaita'
   'libelf'
   'libglvnd'
   'libplacebo'

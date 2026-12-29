@@ -24,7 +24,6 @@ readonly icon="${install_root}/usr/share/icons/hicolor/scalable/apps/space.bigra
 
 [[ -x "${binary}" ]]
 [[ -x "${runtime}/mocktail_updater" ]]
-[[ -x "${runtime}/mocktail_failure_dialog" ]]
 [[ -x "${runtime}/mocktail_webview_helper" ]]
 [[ -x "${runtime}/mocktail_freebsd_socket_helper" ]]
 LC_ALL=C readelf -h "${runtime}/mocktail_freebsd_socket_helper" |
@@ -32,7 +31,9 @@ LC_ALL=C readelf -h "${runtime}/mocktail_freebsd_socket_helper" |
 readelf -h "${binary}" | grep -Fq 'ELF64'
 readelf -h "${runtime}/mocktail_updater" | grep -Fq 'ELF64'
 readelf -d "${binary}" | grep -Eq '\$ORIGIN/\.\./(lib|lib64)/mocktail'
-readelf -d "${runtime}/mocktail_failure_dialog" | grep -Fq 'libadwaita-1.so.0'
+if [[ -e "${runtime}/mocktail_failure_dialog" ]]; then
+  readelf -d "${runtime}/mocktail_failure_dialog" | grep -Fq 'libadwaita-1.so.0'
+fi
 ! readelf -d "${binary}" | grep -Fq 'libadwaita-1.so.0'
 
 [[ -f "${runtime}/libOpenSLES.so" ]]

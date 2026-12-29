@@ -591,6 +591,9 @@ int main(int argc, char* argv[]) {
     failure_dialog = mocktail::runtime::FailureDialogMonitor::Start(
         environment,
         "Mocktail could not start Roblox because of an internal error.");
+    if (!failure_dialog.active()) {
+      std::cerr << "[runtime] failure dialog=none\n";
+    }
   }
   if (use_memory_limit) {
     if (!memory_limit_watchdog.Start(memory_limit_bytes, &command_line_error)) {

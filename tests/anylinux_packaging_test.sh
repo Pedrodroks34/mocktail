@@ -93,12 +93,14 @@ if [[ "$1" == --make-appimage ]]; then
   fi
   exit 0
 fi
-[[ "$#" == 8 && "$1" == /usr/bin/mocktail &&
+if [[ "$3" == /usr/lib/mocktail/mocktail_failure_dialog ]]; then
+  set -- "$1" "$2" "${@:4}"
+fi
+[[ "$#" == 7 && "$1" == /usr/bin/mocktail &&
    "$2" == /usr/lib/mocktail/mocktail_webview_helper &&
-   "$3" == /usr/lib/mocktail/mocktail_failure_dialog &&
-   "$4" == /usr/lib/mocktail/mocktail_updater &&
-   "$5" == /usr/lib/mocktail && "$6" == /usr/share/mocktail &&
-   "$7" == /usr/bin/bash && "$8" == /usr/lib/mocktail/mocktail_cookie_helper ]]
+   "$3" == /usr/lib/mocktail/mocktail_updater &&
+   "$4" == /usr/lib/mocktail && "$5" == /usr/share/mocktail &&
+   "$6" == /usr/bin/bash && "$7" == /usr/lib/mocktail/mocktail_cookie_helper ]]
 [[ "${DESKTOP}" == /usr/share/applications/space.bigrat.mocktail.desktop ]]
 [[ "${MAIN_BIN}" == mocktail && "${STRACE_MODE}" == 1 ]]
 [[ "${STRACE_BINARY}" == mocktail && "${STRACE_FLAGS}" == --help ]]

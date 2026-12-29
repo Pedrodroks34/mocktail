@@ -120,7 +120,6 @@ for path in \
     run.sh \
     mocktail/bin/mocktail \
     mocktail/bin/mocktail_updater \
-    mocktail/bin/mocktail_failure_dialog \
     mocktail/bin/mocktail_webview_helper \
     mocktail/bin/mocktail_cookie_helper \
     mocktail/bin/mocktail_freebsd_socket_helper \
@@ -423,7 +422,6 @@ done
 [[ ! -e "${standalone_runtime}/libexec/webkit2gtk-4.1" ]]
 [[ ! -e "${standalone_runtime}/lib/girepository-1.0" ]]
 [[ ! -e "${standalone_runtime}/runtime/share/girepository-1.0" ]]
-[[ -f "${standalone_runtime}/lib/libadwaita-1.so.0" ]]
 [[ -n "$(find "${standalone_runtime}/lib" -mindepth 1 -type f \
   -print -quit)" ]]
 [[ -n "$(find "${standalone_runtime}/libexec" -mindepth 1 -type f \

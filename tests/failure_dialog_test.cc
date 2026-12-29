@@ -100,6 +100,19 @@ MapEnvironment DialogEnvironment(const FakeDialogHelper& helper) {
   });
 }
 
+TEST(FailureDialogTest, LogsWarningsWithoutADialogHelper) {
+  const MapEnvironment environment({
+      {"DISPLAY", ":test"},
+      {"MOCKTAIL_FAILURE_DIALOG_HELPER", "/missing/mocktail_failure_dialog"},
+  });
+
+  testing::internal::CaptureStderr();
+  EXPECT_FALSE(ShowWarningDialog(environment, "Sign in again."));
+  EXPECT_EQ(testing::internal::GetCapturedStderr(),
+            "[WARNING] Sign in again.\n");
+  EXPECT_FALSE(FailureDialogMonitor::Start(environment, "ignored").active());
+}
+
 TEST(FailureDialogTest, DisablesDialogsForCanaryAndHeadlessLaunches) {
   FakeDialogHelper helper;
   const MapEnvironment canary({

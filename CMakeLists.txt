@@ -208,7 +208,6 @@ pkg_check_modules(CAPSTONE REQUIRED IMPORTED_TARGET capstone)
 pkg_check_modules(GIO REQUIRED IMPORTED_TARGET gio-2.0)
 pkg_check_modules(LIBSECRET QUIET IMPORTED_TARGET libsecret-1)
 pkg_check_modules(GTK4 REQUIRED IMPORTED_TARGET gtk4)
-pkg_check_modules(LIBADWAITA REQUIRED IMPORTED_TARGET "libadwaita-1>=1.6")
 pkg_check_modules(WEBKITGTK6 REQUIRED IMPORTED_TARGET webkitgtk-6.0)
 
 add_library(mocktail_update STATIC
@@ -366,11 +365,19 @@ target_compile_definitions(mocktail_failure_dialog_runtime PRIVATE
 )
 mocktail_apply_compile_options(mocktail_failure_dialog_runtime)
 
-add_executable(mocktail_failure_dialog
-  src/ui/mocktail_failure_dialog.cc
+option(MOCKTAIL_BUILD_GTK_DIALOG
+  "Build the GTK window for errors, warnings and update progress"
+  OFF
 )
-target_link_libraries(mocktail_failure_dialog PRIVATE PkgConfig::LIBADWAITA)
-mocktail_apply_compile_options(mocktail_failure_dialog)
+if(MOCKTAIL_BUILD_GTK_DIALOG)
+  pkg_check_modules(LIBADWAITA REQUIRED IMPORTED_TARGET "libadwaita-1>=1.6")
+  add_executable(mocktail_failure_dialog
+    src/ui/mocktail_failure_dialog.cc
+  )
+  target_link_libraries(mocktail_failure_dialog PRIVATE PkgConfig::LIBADWAITA)
+  mocktail_apply_compile_options(mocktail_failure_dialog)
+  set(MOCKTAIL_GTK_DIALOG_TARGET mocktail_failure_dialog)
+endif()
 
 add_executable(mocktail_cookie_helper src/runtime/mocktail_cookie_helper.cc)
 if(LIBSECRET_FOUND)
@@ -680,7 +687,7 @@ install(TARGETS mocktail
 install(TARGETS
     mocktail
     mocktail_updater
-    mocktail_failure_dialog
+    ${MOCKTAIL_GTK_DIALOG_TARGET}
     mocktail_webview_helper
     mocktail_cookie_helper
     mocktail_audio_sdl
@@ -808,7 +815,9 @@ endif()
 include(CPack)
 
 add_dependencies(mocktail all_stubs)
-add_dependencies(mocktail mocktail_failure_dialog)
+if(MOCKTAIL_BUILD_GTK_DIALOG)
+  add_dependencies(mocktail mocktail_failure_dialog)
+endif()
 add_dependencies(mocktail mocktail_webview_helper mocktail_cookie_helper)
 
 if(BUILD_TESTING)

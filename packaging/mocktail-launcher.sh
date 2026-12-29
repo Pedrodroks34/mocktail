@@ -423,7 +423,9 @@ CheckSystem() {
 
   if [[ "${ABI_MODE}" == thin ]]; then
     CheckElfDependencies "${MAIN_BINARY}" runtime || status=1
-    CheckElfDependencies "${FAILURE_DIALOG_HELPER}" libadwaita/GTK || status=1
+    if [[ -x "${FAILURE_DIALOG_HELPER}" ]]; then
+      CheckElfDependencies "${FAILURE_DIALOG_HELPER}" libadwaita/GTK || status=1
+    fi
     CheckElfDependencies "${WEBVIEW_HELPER}" WebKit/GTK || status=1
   fi
 
@@ -484,8 +486,6 @@ CheckSystem() {
   Die "missing regular runtime directory: ${RUNTIME_ROOT}"
 [[ -x "${MAIN_BINARY}" ]] || Die "missing executable: ${MAIN_BINARY}"
 [[ -x "${UPDATE_HELPER}" ]] || Die "missing executable: ${UPDATE_HELPER}"
-[[ -x "${FAILURE_DIALOG_HELPER}" ]] ||
-  Die "missing executable: ${FAILURE_DIALOG_HELPER}"
 [[ -x "${WEBVIEW_HELPER}" ]] || Die "missing WebView helper: ${WEBVIEW_HELPER}"
 [[ -x "${ANDROID_BUILD_TOOLS}/aapt" &&
    -x "${ANDROID_BUILD_TOOLS}/apksigner" ]] ||
