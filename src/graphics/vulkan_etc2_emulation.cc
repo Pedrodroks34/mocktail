@@ -1,5 +1,6 @@
 #include "mocktail/graphics/vulkan_etc2_emulation.h"
 
+#include "mocktail/graphics/etc2_bc7_transcoder.h"
 #include "mocktail/graphics/texture_override.h"
 
 #include <algorithm>
@@ -76,7 +77,7 @@ VkFormatFeatureFlags EmulatedEtc2FormatFeatures(
 
 bool Etc2UploadByteCounts(EtcFormat format, const VkExtent3D& extent,
                           std::uint32_t layer_count, VkDeviceSize* compressed,
-                          VkDeviceSize* decoded) {
+                          VkDeviceSize* decoded, bool bc7) {
   if (extent.width == 0 || extent.height == 0 || extent.depth != 1 ||
       layer_count == 0 || compressed == nullptr || decoded == nullptr) {
     return false;
@@ -85,8 +86,10 @@ bool Etc2UploadByteCounts(EtcFormat format, const VkExtent3D& extent,
       ((static_cast<VkDeviceSize>(extent.width) + 3) / 4) *
       ((static_cast<VkDeviceSize>(extent.height) + 3) / 4);
   *compressed = blocks * EtcBlockBytes(format) * layer_count;
-  *decoded = static_cast<VkDeviceSize>(extent.width) * extent.height *
-             EtcDecodedTexelBytes(format) * layer_count;
+  *decoded = (bc7 ? blocks * kBc7BlockBytes
+                  : static_cast<VkDeviceSize>(extent.width) * extent.height *
+                        EtcDecodedTexelBytes(format)) *
+             layer_count;
   return true;
 }
 
@@ -110,6 +113,10 @@ bool Etc2SupportAdvertised() {
   static const bool advertised =
       Etc2SupportAdvertised(std::getenv("MOCKTAIL_ADVERTISE_ETC2"));
   return advertised;
+}
+
+bool Bc7TexturesEnabled(const char* value) {
+  return value == nullptr || std::strcmp(value, "0") != 0;
 }
 
 std::uint32_t SmallTextureUpscale(const char* value) {
@@ -162,9 +169,36 @@ unsigned DecodeWorkerCount() {
   return count;
 }
 
+// Next to the shader cache, which names the folder.
+std::unique_ptr<Etc2Bc7Cache> OpenBc7Cache() {
+  constexpr std::uint64_t kMaxBytes = 512ULL << 20;
+  const char* const enabled = std::getenv("MOCKTAIL_BC7_CACHE");
+  const char* const shaders =
+      std::getenv("MOCKTAIL_VULKAN_SHADER_CACHE_HOST_PATH");
+  if ((enabled != nullptr && std::strcmp(enabled, "0") == 0) ||
+      shaders == nullptr) {
+    return nullptr;
+  }
+  const std::string path(shaders);
+  const std::size_t slash = path.rfind('/');
+  if (slash == std::string::npos) {
+    return nullptr;
+  }
+  auto cache =
+      Etc2Bc7Cache::Open(path.substr(0, slash) + "/bc7textures.bin", kMaxBytes);
+  if (cache == nullptr) {
+    std::fprintf(stderr, "  [vulkan] no BC7 texture cache in this session\n");
+  }
+  return cache;
+}
+
 struct HostDevice {
   VkDevice device = VK_NULL_HANDLE;
+  // Some images are ours to decode: every ETC2 one with `decodes_all`, and the
+  // opaque ones with `bc7`.
   bool emulated = false;
+  bool decodes_all = false;
+  bool bc7 = false;
   VkPhysicalDeviceMemoryProperties memory{};
   PFN_vkCreateImage create_image = nullptr;
   PFN_vkDestroyImage destroy_image = nullptr;
@@ -224,6 +258,55 @@ bool IsColorFormat(EtcFormat format) {
          format == EtcFormat::kEtc2Rgba8;
 }
 
+// Drivers without ETC2 hardware may still offer it and store plain RGBA8, eight
+// times the size of the texture they were given.
+bool DriverExpandsEtc2(PFN_vkGetDeviceProcAddr get, const HostDevice& dev) {
+  const auto requirements = DeviceProc<PFN_vkGetImageMemoryRequirements>(
+      get, dev.device, "vkGetImageMemoryRequirements");
+  if (requirements == nullptr || dev.create_image == nullptr ||
+      dev.destroy_image == nullptr) {
+    return false;
+  }
+  constexpr std::uint32_t kSize = 1024;
+  constexpr VkDeviceSize kCompressedBytes = kSize * kSize / 2;
+  VkImageCreateInfo info{};
+  info.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO;
+  info.imageType = VK_IMAGE_TYPE_2D;
+  info.format = VK_FORMAT_ETC2_R8G8B8_UNORM_BLOCK;
+  info.extent = {kSize, kSize, 1};
+  info.mipLevels = 1;
+  info.arrayLayers = 1;
+  info.samples = VK_SAMPLE_COUNT_1_BIT;
+  info.usage = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+  VkImage image = VK_NULL_HANDLE;
+  if (dev.create_image(dev.device, &info, nullptr, &image) != VK_SUCCESS) {
+    return false;
+  }
+  VkMemoryRequirements memory{};
+  requirements(dev.device, image, &memory);
+  dev.destroy_image(dev.device, image, nullptr);
+  return memory.size >= 4 * kCompressedBytes;
+}
+
+// Only what every BC7 implementation supports.
+bool StoresAsBc7(const HostDevice& dev, const VkImageCreateInfo& info,
+                 EtcFormat format) {
+  constexpr VkImageUsageFlags kUsage = VK_IMAGE_USAGE_SAMPLED_BIT |
+                                       VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
+                                       VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+  return dev.bc7 && format == EtcFormat::kEtc2Rgb8 &&
+         info.imageType == VK_IMAGE_TYPE_2D &&
+         info.tiling == VK_IMAGE_TILING_OPTIMAL && (info.usage & ~kUsage) == 0 &&
+         (info.flags & VK_IMAGE_CREATE_BLOCK_TEXEL_VIEW_COMPATIBLE_BIT) == 0;
+}
+
+void UseBc7(Etc2EmulatedFormat* format) {
+  format->host_format = format->host_format == VK_FORMAT_R8G8B8A8_SRGB
+                            ? VK_FORMAT_BC7_SRGB_BLOCK
+                            : VK_FORMAT_BC7_UNORM_BLOCK;
+  format->bc7 = true;
+}
+
 struct Staging {
   VkDevice device = VK_NULL_HANDLE;
   VkBuffer buffer = VK_NULL_HANDLE;
@@ -242,6 +325,7 @@ struct PendingUpload {
   VkDeviceSize decoded = 0;
   VkDeviceSize target_offset = 0;
   EtcFormat format = EtcFormat::kEtc2Rgb8;
+  bool bc7 = false;
   VkImage image = VK_NULL_HANDLE;
   std::uint32_t mip_level = 0;
   std::uint32_t width = 0;
@@ -413,7 +497,8 @@ bool PlanRegions(const ImageRecord& record, VkDevice device, VkBuffer source,
     PendingUpload upload;
     if (!Etc2UploadByteCounts(record.format.etc_format, region.imageExtent,
                               region.imageSubresource.layerCount,
-                              &upload.compressed, &upload.decoded)) {
+                              &upload.compressed, &upload.decoded,
+                              record.format.bc7)) {
       return false;
     }
     if (scale > 1 && region.imageSubresource.layerCount != 1) {
@@ -424,6 +509,7 @@ bool PlanRegions(const ImageRecord& record, VkDevice device, VkBuffer source,
     upload.source_offset = region.bufferOffset;
     upload.target_offset = *total;
     upload.format = record.format.etc_format;
+    upload.bc7 = record.format.bc7;
     upload.image = destination;
     upload.mip_level = region.imageSubresource.mipLevel;
     upload.width = region.imageExtent.width;
@@ -511,6 +597,7 @@ struct VulkanEtc2Emulation::State {
   std::unordered_map<VkDeviceMemory, Mapping> mappings;
   std::unordered_map<VkCommandBuffer, CommandRecord> commands;
   std::atomic<bool> has_commands{false};
+  std::unique_ptr<Etc2Bc7Cache> bc7_cache;
   TextureOverrides overrides = TextureOverrides::FromEnvironment();
   const std::uint32_t upscale =
       SmallTextureUpscale(std::getenv("MOCKTAIL_SMALL_TEXTURE_UPSCALE"));
@@ -667,7 +754,7 @@ bool VulkanEtc2Emulation::PhysicalDeviceNeedsEmulation(
 
 void VulkanEtc2Emulation::RegisterDevice(
     VkDevice device, VkPhysicalDevice physical_device, bool emulated,
-    const VkPhysicalDeviceMemoryProperties& memory,
+    bool bc_enabled, const VkPhysicalDeviceMemoryProperties& memory,
     PFN_vkGetDeviceProcAddr get_device_proc_addr) {
   static_cast<void>(physical_device);
   if (device == VK_NULL_HANDLE || get_device_proc_addr == nullptr) {
@@ -676,7 +763,7 @@ void VulkanEtc2Emulation::RegisterDevice(
   auto dev = std::make_unique<HostDevice>();
   const auto get = get_device_proc_addr;
   dev->device = device;
-  dev->emulated = emulated;
+  dev->decodes_all = emulated;
   dev->memory = memory;
   dev->create_image = DeviceProc<PFN_vkCreateImage>(get, device, "vkCreateImage");
   dev->destroy_image =
@@ -714,12 +801,24 @@ void VulkanEtc2Emulation::RegisterDevice(
   dev->get_buffer_memory_requirements =
       DeviceProc<PFN_vkGetBufferMemoryRequirements>(
           get, device, "vkGetBufferMemoryRequirements");
+  // Overrides and upscaling need the texels.
+  dev->bc7 = bc_enabled && !EmulationDisabledByEnvironment() &&
+             Bc7TexturesEnabled(std::getenv("MOCKTAIL_BC7_TEXTURES")) &&
+             state_->upscale == 1 && !state_->overrides.enabled() &&
+             (emulated || DriverExpandsEtc2(get, *dev));
+  dev->emulated = emulated || dev->bc7;
   if (emulated) {
     std::fprintf(stderr,
                  "  [vulkan] ETC2/EAC emulation enabled: compressed uploads "
                  "decode to RGBA8/R16 host images\n");
   }
+  if (dev->bc7) {
+    std::fprintf(stderr, "  [vulkan] opaque ETC2 textures are stored as BC7\n");
+  }
   std::lock_guard<std::shared_mutex> lock(state_->devices_mutex);
+  if (dev->bc7 && state_->bc7_cache == nullptr) {
+    state_->bc7_cache = OpenBc7Cache();
+  }
   state_->devices.erase(
       std::remove_if(state_->devices.begin(), state_->devices.end(),
                      [device](const std::unique_ptr<HostDevice>& candidate) {
@@ -779,6 +878,11 @@ VkResult VulkanEtc2Emulation::CreateImage(VkDevice device,
   Etc2EmulatedFormat format;
   if (!dev->emulated || create_info == nullptr ||
       !LookupEmulatedEtc2Format(create_info->format, &format)) {
+    return dev->create_image(device, create_info, allocator, image);
+  }
+  if (StoresAsBc7(*dev, *create_info, format.etc_format)) {
+    UseBc7(&format);
+  } else if (!dev->decodes_all) {
     return dev->create_image(device, create_info, allocator, image);
   }
   VkImageCreateInfo host_info = *create_info;
@@ -843,6 +947,13 @@ VkResult VulkanEtc2Emulation::CreateImageView(
   Etc2EmulatedFormat format;
   if (!dev->emulated || create_info == nullptr ||
       !LookupEmulatedEtc2Format(create_info->format, &format)) {
+    return dev->create_image_view(device, create_info, allocator, view);
+  }
+  ImageRecord record;
+  if (state_->LookupImage(*dev, create_info->image, &record) &&
+      record.format.bc7) {
+    UseBc7(&format);
+  } else if (!dev->decodes_all) {
     return dev->create_image_view(device, create_info, allocator, view);
   }
   VkImageViewCreateInfo host_info = *create_info;
@@ -1328,6 +1439,7 @@ void VulkanEtc2Emulation::PrepareSubmit(const VkCommandBuffer* command_buffers,
       job.height = upload.height;
       job.destination = decoded + layer * decoded_layer;
       job.destination_bytes = decoded_layer;
+      job.bc7 = upload.bc7;
       jobs.push_back(job);
     }
     compressed_offset += copy.compressed;
@@ -1344,7 +1456,8 @@ void VulkanEtc2Emulation::PrepareSubmit(const VkCommandBuffer* command_buffers,
     }
   }
   memory_lock.unlock();
-  DecodeEtcJobs(jobs.data(), jobs.size(), DecodeWorkerCount());
+  DecodeEtcJobs(jobs.data(), jobs.size(), DecodeWorkerCount(),
+                state_->bc7_cache.get());
   for (const EtcDecodeJob& job : jobs) {
     if (!job.ok) {
       LogFailure("could not decode an upload layer");

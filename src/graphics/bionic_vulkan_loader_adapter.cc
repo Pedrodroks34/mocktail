@@ -1593,6 +1593,7 @@ VKAPI_ATTR VkResult VKAPI_CALL vkCreateDevice(
     host_memory_properties(physical_device, &memory_properties);
   }
   State().etc2.RegisterDevice(*device, physical_device, etc2_emulated,
+                              enabled.root.features.textureCompressionBC,
                               memory_properties, host_get_device_proc_addr);
 
   std::uint32_t queue_family_count = 0;

@@ -1,5 +1,7 @@
 #include "mocktail/graphics/etc2_decoder.h"
 
+#include "mocktail/graphics/etc2_bc7_transcoder.h"
+
 #include <algorithm>
 #include <array>
 #include <pthread.h>
@@ -7,6 +9,7 @@
 #include <atomic>
 #include <condition_variable>
 #include <deque>
+#include <cstring>
 #include <limits>
 #include <mutex>
 #include <thread>
@@ -146,49 +149,70 @@ void DecodeRgbBlock(const std::uint8_t* b, bool punchthrough,
   }
   const int tables[2] = {b[3] >> 5, (b[3] >> 2) & 7};
   const bool flipped = (b[3] & 1) != 0;
-  for (int x = 0; x < 4; ++x) {
-    for (int y = 0; y < 4; ++y) {
-      const int texel = x * 4 + y;
-      const int index = index_of(texel);
-      if (!opaque && index == 2) {
-        write(texel, 0, 0, 0, 0);
-        continue;
-      }
-      const int sub = flipped ? (y >= 2 ? 1 : 0) : (x >= 2 ? 1 : 0);
+  std::uint8_t palette[2][4][4];
+  for (int sub = 0; sub < 2; ++sub) {
+    for (int index = 0; index < 4; ++index) {
+      const bool transparent = !opaque && index == 2;
       const int modifier =
           (!opaque && index == 0) ? 0 : kEtc1Modifiers[tables[sub]][index];
-      write(texel, base[sub][0] + modifier, base[sub][1] + modifier,
-            base[sub][2] + modifier, 255);
+      for (int c = 0; c < 3; ++c) {
+        palette[sub][index][c] =
+            transparent ? 0 : Clamp255(base[sub][c] + modifier);
+      }
+      palette[sub][index][3] = transparent ? 0 : 255;
     }
+  }
+  // Bit per texel: set where the texel is in the second half.
+  const int second_half = flipped ? 0xcccc : 0xff00;
+  for (int texel = 0; texel < 16; ++texel) {
+    std::memcpy(out->data() + static_cast<std::size_t>(texel) * 4,
+                palette[(second_half >> texel) & 1][index_of(texel)], 4);
   }
 }
 
-int EacIndex(const std::uint8_t* b, int texel) {
+// Three bits per texel, texel 0 in the top bits of the low 48.
+std::uint64_t EacIndices(const std::uint8_t* b) {
   std::uint64_t bits = 0;
   for (int i = 2; i < 8; ++i) {
     bits = (bits << 8) | b[i];
   }
-  return static_cast<int>((bits >> (45 - texel * 3)) & 7);
+  return bits;
 }
 
-int EacModifier(const std::uint8_t* b, int texel) {
-  return kEacModifiers[b[1] & 15][EacIndex(b, texel)];
+int EacIndex(std::uint64_t indices, int texel) {
+  return static_cast<int>((indices >> (45 - texel * 3)) & 7);
 }
 
-std::uint16_t DecodeR11(const std::uint8_t* b, int texel, bool is_signed) {
-  const int multiplier = b[1] >> 4;
-  const int modifier = EacModifier(b, texel);
-  const int scaled = multiplier != 0 ? modifier * multiplier * 8 : modifier;
-  if (!is_signed) {
-    const int value = std::clamp(b[0] * 8 + 4 + scaled, 0, 2047);
-    return static_cast<std::uint16_t>((value << 5) | (value >> 6));
+std::array<std::uint8_t, 8> AlphaPalette(const std::uint8_t* b) {
+  std::array<std::uint8_t, 8> palette;
+  for (int index = 0; index < 8; ++index) {
+    palette[index] =
+        Clamp255(b[0] + kEacModifiers[b[1] & 15][index] * (b[1] >> 4));
   }
-  const int base = std::max(-127, static_cast<int>(static_cast<std::int8_t>(b[0])));
-  const int value = std::clamp(base * 8 + scaled, -1023, 1023);
-  const int magnitude = value < 0 ? -value : value;
-  const int expanded = (magnitude << 5) | (magnitude >> 5);
-  return static_cast<std::uint16_t>(
-      static_cast<std::int16_t>(value < 0 ? -expanded : expanded));
+  return palette;
+}
+
+std::array<std::uint16_t, 8> R11Palette(const std::uint8_t* b,
+                                        bool is_signed) {
+  std::array<std::uint16_t, 8> palette;
+  const int multiplier = b[1] >> 4;
+  for (int index = 0; index < 8; ++index) {
+    const int modifier = kEacModifiers[b[1] & 15][index];
+    const int scaled = multiplier != 0 ? modifier * multiplier * 8 : modifier;
+    if (!is_signed) {
+      const int value = std::clamp(b[0] * 8 + 4 + scaled, 0, 2047);
+      palette[index] = static_cast<std::uint16_t>((value << 5) | (value >> 6));
+      continue;
+    }
+    const int base =
+        std::max(-127, static_cast<int>(static_cast<std::int8_t>(b[0])));
+    const int value = std::clamp(base * 8 + scaled, -1023, 1023);
+    const int magnitude = value < 0 ? -value : value;
+    const int expanded = (magnitude << 5) | (magnitude >> 5);
+    palette[index] = static_cast<std::uint16_t>(
+        static_cast<std::int16_t>(value < 0 ? -expanded : expanded));
+  }
+  return palette;
 }
 
 }  // namespace
@@ -218,22 +242,25 @@ namespace {
 
 constexpr std::uint64_t kBlocksPerBand = 1024;
 constexpr std::uint64_t kParallelMinimumBlocks = 4096;
+constexpr std::size_t kCacheMinimumBlocks = 64;
 
 bool ImageFits(EtcFormat format, const std::uint8_t* source,
                std::size_t source_bytes, std::uint32_t width,
                std::uint32_t height, const std::uint8_t* destination,
-               std::size_t destination_bytes) {
+               std::size_t destination_bytes, bool bc7) {
   if (source == nullptr || destination == nullptr || width == 0 ||
-      height == 0) {
+      height == 0 || (bc7 && format != EtcFormat::kEtc2Rgb8)) {
     return false;
   }
   const std::uint64_t blocks_wide = (static_cast<std::uint64_t>(width) + 3) / 4;
   const std::uint64_t blocks_high =
       (static_cast<std::uint64_t>(height) + 3) / 4;
+  const std::uint64_t output_bytes =
+      bc7 ? blocks_wide * blocks_high * kBc7BlockBytes
+          : static_cast<std::uint64_t>(width) * height *
+                EtcDecodedTexelBytes(format);
   return blocks_wide * blocks_high * EtcBlockBytes(format) <= source_bytes &&
-         static_cast<std::uint64_t>(width) * height *
-                 EtcDecodedTexelBytes(format) <=
-             destination_bytes;
+         output_bytes <= destination_bytes;
 }
 
 }  // namespace
@@ -249,10 +276,18 @@ bool DecodeEtcImage(EtcFormat format, const std::uint8_t* source,
 
 namespace {
 
+std::size_t Bc7JobBlocks(const EtcDecodeJob& job) {
+  return (static_cast<std::size_t>(job.width) + 3) / 4 *
+         ((static_cast<std::size_t>(job.height) + 3) / 4);
+}
+
+enum class BandWork { kDecode, kLoad, kStore };
+
 struct DecodeBand {
   EtcDecodeJob* job;
   std::uint32_t first_block_row;
   std::uint32_t block_row_count;
+  BandWork work = BandWork::kDecode;
 };
 
 struct DecodeBandQueue {
@@ -261,6 +296,7 @@ struct DecodeBandQueue {
   std::mutex mutex;
   std::condition_variable completed;
   unsigned workers = 0;
+  Etc2Bc7Cache* cache = nullptr;
 
   void Run() {
     for (;;) {
@@ -269,11 +305,22 @@ struct DecodeBandQueue {
         return;
       }
       const DecodeBand& band = bands[index];
-      const EtcDecodeJob& job = *band.job;
+      EtcDecodeJob& job = *band.job;
+      if (band.work == BandWork::kLoad) {
+        job.key = Etc2Bc7Cache::Hash(job.source, Bc7JobBlocks(job) * 8);
+        job.cached = cache->Load(job.key, job.destination,
+                                 Bc7JobBlocks(job) * kBc7BlockBytes);
+        continue;
+      }
+      if (band.work == BandWork::kStore) {
+        cache->Store(job.key, job.destination,
+                     Bc7JobBlocks(job) * kBc7BlockBytes);
+        continue;
+      }
       DecodeEtcImageBlockRows(job.format, job.source, job.source_bytes,
                               job.width, job.height, band.first_block_row,
                               band.block_row_count, job.destination,
-                              job.destination_bytes);
+                              job.destination_bytes, job.bc7);
     }
   }
 };
@@ -355,21 +402,55 @@ class DecodeWorkerPool {
   bool stopping_ = false;
 };
 
+void RunBands(std::vector<DecodeBand> bands, unsigned worker_count,
+              bool parallel, Etc2Bc7Cache* cache) {
+  DecodeBandQueue queue;
+  queue.bands = std::move(bands);
+  queue.cache = cache;
+  const std::size_t threads =
+      parallel ? std::min<std::size_t>(std::max(worker_count, 1U),
+                                       queue.bands.size())
+               : 1;
+  if (threads <= 1) {
+    queue.Run();
+  } else {
+    static DecodeWorkerPool pool;
+    pool.Run(&queue, static_cast<unsigned>(threads - 1));
+  }
+}
+
 }  // namespace
 
 void DecodeEtcJobs(EtcDecodeJob* jobs, std::size_t count,
-                   unsigned worker_count) {
+                   unsigned worker_count, Etc2Bc7Cache* cache) {
   if (jobs == nullptr) {
     return;
   }
-  DecodeBandQueue queue;
-  std::vector<DecodeBand>& bands = queue.bands;
+  std::vector<DecodeBand> cache_bands;
   std::uint64_t total_blocks = 0;
   for (std::size_t index = 0; index < count; ++index) {
     EtcDecodeJob& job = jobs[index];
+    job.cached = false;
     job.ok = ImageFits(job.format, job.source, job.source_bytes, job.width,
-                       job.height, job.destination, job.destination_bytes);
+                       job.height, job.destination, job.destination_bytes,
+                       job.bc7);
     if (!job.ok) {
+      continue;
+    }
+    const std::size_t blocks = Bc7JobBlocks(job);
+    total_blocks += blocks;
+    if (cache != nullptr && job.bc7 && blocks >= kCacheMinimumBlocks) {
+      cache_bands.push_back({&job, 0, 0, BandWork::kLoad});
+    }
+  }
+  const bool parallel = total_blocks >= kParallelMinimumBlocks;
+  if (!cache_bands.empty()) {
+    RunBands(cache_bands, worker_count, parallel, cache);
+  }
+  std::vector<DecodeBand> bands;
+  for (std::size_t index = 0; index < count; ++index) {
+    EtcDecodeJob& job = jobs[index];
+    if (!job.ok || job.cached) {
       continue;
     }
     const std::uint32_t blocks_wide =
@@ -382,20 +463,30 @@ void DecodeEtcJobs(EtcDecodeJob* jobs, std::size_t count,
       bands.push_back(
           {&job, row, std::min(rows_per_band, blocks_high - row)});
     }
-    total_blocks += static_cast<std::uint64_t>(blocks_wide) * blocks_high;
   }
-
-  const std::size_t threads =
-      total_blocks < kParallelMinimumBlocks
-          ? 1
-          : std::min<std::size_t>(std::max(worker_count, 1U), bands.size());
-  if (threads <= 1) {
-    queue.Run();
-  } else {
-    static DecodeWorkerPool pool;
-    pool.Run(&queue, static_cast<unsigned>(threads - 1));
+  if (!bands.empty()) {
+    RunBands(std::move(bands), worker_count, parallel, nullptr);
+  }
+  cache_bands.erase(
+      std::remove_if(cache_bands.begin(), cache_bands.end(),
+                     [](const DecodeBand& band) { return band.job->cached; }),
+      cache_bands.end());
+  for (DecodeBand& band : cache_bands) {
+    band.work = BandWork::kStore;
+  }
+  if (!cache_bands.empty()) {
+    RunBands(std::move(cache_bands), worker_count, parallel, cache);
   }
 }
+
+// About six in ten blocks of a game's textures repeat an earlier one.
+struct RecentBlock {
+  std::uint64_t key = 0;
+  std::uint8_t bc7[kBc7BlockBytes] = {};
+  bool used = false;
+};
+constexpr std::uint64_t kHashFactor = 0x9e3779b97f4a7c15;
+thread_local std::array<RecentBlock, 4096> recent_blocks;
 
 bool DecodeEtcImageBlockRows(EtcFormat format, const std::uint8_t* source,
                              std::size_t source_bytes, std::uint32_t width,
@@ -403,9 +494,9 @@ bool DecodeEtcImageBlockRows(EtcFormat format, const std::uint8_t* source,
                              std::uint32_t first_block_row,
                              std::uint32_t block_row_count,
                              std::uint8_t* destination,
-                             std::size_t destination_bytes) {
+                             std::size_t destination_bytes, bool bc7) {
   if (!ImageFits(format, source, source_bytes, width, height, destination,
-                 destination_bytes)) {
+                 destination_bytes, bc7)) {
     return false;
   }
   const std::uint64_t blocks_wide = (static_cast<std::uint64_t>(width) + 3) / 4;
@@ -425,44 +516,61 @@ bool DecodeEtcImageBlockRows(EtcFormat format, const std::uint8_t* source,
     for (std::uint64_t bx = 0; bx < blocks_wide; ++bx) {
       const std::uint8_t* block =
           source + (by * blocks_wide + bx) * block_bytes;
-      if (format == EtcFormat::kEtc2Rgb8 || format == EtcFormat::kEtc2Rgb8A1) {
-        DecodeRgbBlock(block, format == EtcFormat::kEtc2Rgb8A1, &rgba);
-      } else if (format == EtcFormat::kEtc2Rgba8) {
-        DecodeRgbBlock(block + 8, false, &rgba);
+      if (bc7) {
+        std::uint64_t key;
+        std::memcpy(&key, block, sizeof(key));
+        RecentBlock& recent = recent_blocks[(key * kHashFactor) >> 52];
+        if (!recent.used || recent.key != key) {
+          DecodeRgbBlock(block, false, &rgba);
+          TranscodeEtc2RgbBlockToBc7(block, rgba.data(), recent.bc7);
+          recent.key = key;
+          recent.used = true;
+        }
+        std::memcpy(destination + (by * blocks_wide + bx) * kBc7BlockBytes,
+                    recent.bc7, kBc7BlockBytes);
+        continue;
       }
-      for (std::uint32_t y = 0; y < 4 && by * 4 + y < height; ++y) {
-        for (std::uint32_t x = 0; x < 4 && bx * 4 + x < width; ++x) {
-          const int texel = static_cast<int>(x * 4 + y);
-          std::uint8_t* out =
-              destination + ((by * 4 + y) * width + bx * 4 + x) * texel_bytes;
-          switch (format) {
-            case EtcFormat::kEtc2Rgb8:
-            case EtcFormat::kEtc2Rgb8A1:
-            case EtcFormat::kEtc2Rgba8:
-              std::copy_n(rgba.data() + texel * 4, 4, out);
-              if (format == EtcFormat::kEtc2Rgba8) {
-                const int alpha =
-                    block[0] + EacModifier(block, texel) * (block[1] >> 4);
-                out[3] = Clamp255(alpha);
-              }
-              break;
-            case EtcFormat::kEacR11:
-            case EtcFormat::kEacR11Signed:
-            case EtcFormat::kEacRg11:
-            case EtcFormat::kEacRg11Signed: {
-              const bool is_signed = format == EtcFormat::kEacR11Signed ||
-                                     format == EtcFormat::kEacRg11Signed;
-              const int channels = texel_bytes / 2;
-              for (int channel = 0; channel < channels; ++channel) {
-                const std::uint16_t value =
-                    DecodeR11(block + channel * 8, texel, is_signed);
-                out[channel * 2] = static_cast<std::uint8_t>(value);
-                out[channel * 2 + 1] = static_cast<std::uint8_t>(value >> 8);
-              }
-              break;
-            }
+      std::array<std::uint8_t, 64> texels;  // Row-major.
+      if (format == EtcFormat::kEtc2Rgb8 || format == EtcFormat::kEtc2Rgb8A1 ||
+          format == EtcFormat::kEtc2Rgba8) {
+        const bool has_alpha = format == EtcFormat::kEtc2Rgba8;
+        DecodeRgbBlock(has_alpha ? block + 8 : block,
+                       format == EtcFormat::kEtc2Rgb8A1, &rgba);
+        if (has_alpha) {
+          const auto palette = AlphaPalette(block);
+          const std::uint64_t indices = EacIndices(block);
+          for (int texel = 0; texel < 16; ++texel) {
+            rgba[texel * 4 + 3] = palette[EacIndex(indices, texel)];
           }
         }
+        for (int texel = 0; texel < 16; ++texel) {
+          std::memcpy(texels.data() + ((texel & 3) * 4 + (texel >> 2)) * 4,
+                      rgba.data() + texel * 4, 4);
+        }
+      } else {
+        const bool is_signed = format == EtcFormat::kEacR11Signed ||
+                               format == EtcFormat::kEacRg11Signed;
+        const std::size_t channels = texel_bytes / 2;
+        for (std::size_t channel = 0; channel < channels; ++channel) {
+          const std::uint8_t* data = block + channel * 8;
+          const auto palette = R11Palette(data, is_signed);
+          const std::uint64_t indices = EacIndices(data);
+          for (int texel = 0; texel < 16; ++texel) {
+            const std::uint16_t value = palette[EacIndex(indices, texel)];
+            std::uint8_t* out =
+                texels.data() +
+                ((texel & 3) * 4 + (texel >> 2)) * texel_bytes + channel * 2;
+            out[0] = static_cast<std::uint8_t>(value);
+            out[1] = static_cast<std::uint8_t>(value >> 8);
+          }
+        }
+      }
+      const std::size_t row_bytes =
+          std::min<std::uint64_t>(4, width - bx * 4) * texel_bytes;
+      for (std::uint32_t y = 0; y < 4 && by * 4 + y < height; ++y) {
+        std::memcpy(
+            destination + ((by * 4 + y) * width + bx * 4) * texel_bytes,
+            texels.data() + y * 4 * texel_bytes, row_bytes);
       }
     }
   }

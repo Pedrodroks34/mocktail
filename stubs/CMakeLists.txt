@@ -108,6 +108,8 @@ add_library(stub_vulkan SHARED
   ${CMAKE_SOURCE_DIR}/src/graphics/bionic_vulkan_loader_adapter.cc
   ${CMAKE_SOURCE_DIR}/src/graphics/vulkan_text_overlay_compositor.cc
   ${CMAKE_SOURCE_DIR}/src/graphics/vulkan_etc2_emulation.cc
+  ${CMAKE_SOURCE_DIR}/src/graphics/etc2_bc7_transcoder.cc
+  ${CMAKE_SOURCE_DIR}/src/graphics/etc2_bc7_cache.cc
   ${CMAKE_SOURCE_DIR}/src/graphics/etc2_decoder.cc
   ${CMAKE_SOURCE_DIR}/src/graphics/texture_override.cc
 )
@@ -131,3 +133,9 @@ add_custom_target(all_stubs DEPENDS
   stub_android stub_log stub_mediandk mocktail_opensles stub_openmax
   stub_egl stub_glesv2 stub_vulkan
 )
+
+# Lets the compiler vectorize the error sums. The encoder has no NaNs.
+set_source_files_properties(
+  ${CMAKE_SOURCE_DIR}/src/graphics/etc2_bc7_transcoder.cc
+  PROPERTIES COMPILE_OPTIONS
+  "-fassociative-math;-fno-signed-zeros;-fno-trapping-math;-fno-math-errno")

@@ -12,7 +12,11 @@ namespace mocktail::graphics {
 struct Etc2EmulatedFormat {
   VkFormat host_format = VK_FORMAT_UNDEFINED;
   EtcFormat etc_format = EtcFormat::kEtc2Rgb8;
+  bool bc7 = false;
 };
+
+// BC7 keeps opaque textures compressed. Takes "0" to turn it off.
+bool Bc7TexturesEnabled(const char* value);
 
 bool LookupEmulatedEtc2Format(VkFormat format, Etc2EmulatedFormat* out);
 
@@ -21,7 +25,7 @@ VkFormatFeatureFlags EmulatedEtc2FormatFeatures(
 
 bool Etc2UploadByteCounts(EtcFormat format, const VkExtent3D& extent,
                           std::uint32_t layer_count, VkDeviceSize* compressed,
-                          VkDeviceSize* decoded);
+                          VkDeviceSize* decoded, bool bc7 = false);
 
 bool Etc2SupportAdvertised(const char* value);
 bool Etc2SupportAdvertised();
@@ -42,7 +46,7 @@ class VulkanEtc2Emulation final {
                                     PFN_vkGetPhysicalDeviceFeatures host);
 
   void RegisterDevice(VkDevice device, VkPhysicalDevice physical_device,
-                      bool emulated,
+                      bool emulated, bool bc_enabled,
                       const VkPhysicalDeviceMemoryProperties& memory,
                       PFN_vkGetDeviceProcAddr get_device_proc_addr);
   void DestroyDevice(VkDevice device);

@@ -165,6 +165,8 @@ mocktail_apply_compile_options(texture_resample_test)
 
 add_executable(etc2_decoder_test
   etc2_decoder_test.cc
+  ${CMAKE_SOURCE_DIR}/src/graphics/etc2_bc7_transcoder.cc
+  ${CMAKE_SOURCE_DIR}/src/graphics/etc2_bc7_cache.cc
   ${CMAKE_SOURCE_DIR}/src/graphics/etc2_decoder.cc
 )
 target_include_directories(etc2_decoder_test PRIVATE ${CMAKE_SOURCE_DIR}/include)
@@ -172,9 +174,31 @@ target_link_libraries(etc2_decoder_test PRIVATE GTest::gtest_main Threads::Threa
 target_link_options(etc2_decoder_test PRIVATE -Wl,--wrap=pthread_create)
 mocktail_apply_compile_options(etc2_decoder_test)
 
+add_executable(etc2_bc7_cache_test
+  etc2_bc7_cache_test.cc
+  ${CMAKE_SOURCE_DIR}/src/graphics/etc2_bc7_cache.cc
+  ${CMAKE_SOURCE_DIR}/src/graphics/etc2_bc7_transcoder.cc
+  ${CMAKE_SOURCE_DIR}/src/graphics/etc2_decoder.cc
+)
+target_include_directories(etc2_bc7_cache_test PRIVATE ${CMAKE_SOURCE_DIR}/include)
+target_link_libraries(etc2_bc7_cache_test PRIVATE GTest::gtest_main Threads::Threads)
+mocktail_apply_compile_options(etc2_bc7_cache_test)
+
+add_executable(etc2_bc7_transcoder_test
+  etc2_bc7_transcoder_test.cc
+  ${CMAKE_SOURCE_DIR}/src/graphics/etc2_bc7_transcoder.cc
+  ${CMAKE_SOURCE_DIR}/src/graphics/etc2_bc7_cache.cc
+  ${CMAKE_SOURCE_DIR}/src/graphics/etc2_decoder.cc
+)
+target_include_directories(etc2_bc7_transcoder_test PRIVATE ${CMAKE_SOURCE_DIR}/include)
+target_link_libraries(etc2_bc7_transcoder_test PRIVATE GTest::gtest_main Threads::Threads)
+mocktail_apply_compile_options(etc2_bc7_transcoder_test)
+
 add_executable(vulkan_etc2_emulation_test
   vulkan_etc2_emulation_test.cc
   ${CMAKE_SOURCE_DIR}/src/graphics/vulkan_etc2_emulation.cc
+  ${CMAKE_SOURCE_DIR}/src/graphics/etc2_bc7_transcoder.cc
+  ${CMAKE_SOURCE_DIR}/src/graphics/etc2_bc7_cache.cc
   ${CMAKE_SOURCE_DIR}/src/graphics/etc2_decoder.cc
   ${CMAKE_SOURCE_DIR}/src/graphics/texture_override.cc
 )
@@ -1008,6 +1032,8 @@ gtest_discover_tests(frame_rate_policy_test)
 gtest_discover_tests(performance_policy_test)
 gtest_discover_tests(texture_memory_policy_test)
 gtest_discover_tests(texture_resample_test)
+gtest_discover_tests(etc2_bc7_cache_test)
+gtest_discover_tests(etc2_bc7_transcoder_test)
 gtest_discover_tests(etc2_decoder_test)
 gtest_discover_tests(vulkan_etc2_emulation_test)
 gtest_discover_tests(vulkan_loader_adapter_test)

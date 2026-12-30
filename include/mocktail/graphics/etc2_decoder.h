@@ -1,6 +1,8 @@
 #ifndef MOCKTAIL_GRAPHICS_ETC2_DECODER_H_
 #define MOCKTAIL_GRAPHICS_ETC2_DECODER_H_
 
+#include "mocktail/graphics/etc2_bc7_cache.h"
+
 #include <cstddef>
 #include <cstdint>
 
@@ -31,7 +33,7 @@ bool DecodeEtcImageBlockRows(EtcFormat format, const std::uint8_t* source,
                              std::uint32_t first_block_row,
                              std::uint32_t block_row_count,
                              std::uint8_t* destination,
-                             std::size_t destination_bytes);
+                             std::size_t destination_bytes, bool bc7 = false);
 
 struct EtcDecodeJob {
   EtcFormat format = EtcFormat::kEtc2Rgb8;
@@ -41,12 +43,18 @@ struct EtcDecodeJob {
   std::uint32_t height = 0;
   std::uint8_t* destination = nullptr;
   std::size_t destination_bytes = 0;
+  // Write BC7 blocks instead of texels. Only for kEtc2Rgb8.
+  bool bc7 = false;
   bool ok = false;
+  // Set by DecodeEtcJobs.
+  bool cached = false;
+  Etc2Bc7Cache::Key key{};
 };
 
-// Synchronous; job destination buffers must not overlap.
+// Synchronous; job destination buffers must not overlap. BC7 jobs are looked
+// up in the cache, if there is one, and added to it.
 void DecodeEtcJobs(EtcDecodeJob* jobs, std::size_t count,
-                   unsigned worker_count);
+                   unsigned worker_count, Etc2Bc7Cache* cache = nullptr);
 
 }  // namespace mocktail::graphics
 

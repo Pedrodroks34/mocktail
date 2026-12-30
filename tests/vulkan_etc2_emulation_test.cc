@@ -30,6 +30,7 @@ class VulkanEtc2Test : public ::testing::TestWithParam<bool> {
     active = this;
     unsetenv("MOCKTAIL_TEXTURE_OVERRIDE_DIR");
     unsetenv("MOCKTAIL_TEXTURE_DUMP_DIR");
+    unsetenv("MOCKTAIL_BC7_TEXTURES");
     memory_properties.memoryTypeCount = GetParam() ? 2 : 1;
     memory_properties.memoryTypes[0].propertyFlags =
         VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
@@ -46,7 +47,7 @@ class VulkanEtc2Test : public ::testing::TestWithParam<bool> {
     active = nullptr;
   }
 
-  void Start(bool emulated, const char* upscale) {
+  void Start(bool emulated, const char* upscale, bool bc_enabled = false) {
     if (emulation) emulation->DestroyDevice(device);
     if (upscale != nullptr) {
       setenv("MOCKTAIL_SMALL_TEXTURE_UPSCALE", upscale, 1);
@@ -55,7 +56,7 @@ class VulkanEtc2Test : public ::testing::TestWithParam<bool> {
     }
     emulation = std::make_unique<VulkanEtc2Emulation>();
     emulation->RegisterDevice(device, Handle<VkPhysicalDevice>(2), emulated,
-                              memory_properties, GetProc);
+                              bc_enabled, memory_properties, GetProc);
   }
 
   struct Source {
@@ -80,11 +81,12 @@ class VulkanEtc2Test : public ::testing::TestWithParam<bool> {
   }
 
   VkImage CreateImage(std::uint32_t width, std::uint32_t height,
-                      std::uint32_t layers = 1, std::uint32_t mips = 1) {
+                      std::uint32_t layers = 1, std::uint32_t mips = 1,
+                      VkFormat format = VK_FORMAT_ETC2_R8G8B8A8_UNORM_BLOCK) {
     VkImageCreateInfo info{};
     info.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO;
     info.imageType = VK_IMAGE_TYPE_2D;
-    info.format = VK_FORMAT_ETC2_R8G8B8A8_UNORM_BLOCK;
+    info.format = format;
     info.extent = {width, height, 1};
     info.arrayLayers = layers;
     info.mipLevels = mips;
@@ -124,6 +126,17 @@ class VulkanEtc2Test : public ::testing::TestWithParam<bool> {
     return result;
   }
 
+  VkFormat ViewFormat(VkImage image, VkFormat format) {
+    VkImageViewCreateInfo info{};
+    info.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO;
+    info.image = image;
+    info.format = format;
+    VkImageView view = VK_NULL_HANDLE;
+    EXPECT_EQ(emulation->CreateImageView(device, &info, nullptr, &view),
+              VK_SUCCESS);
+    return last_view_format;
+  }
+
   static VkResult VKAPI_CALL HostCreateImage(VkDevice,
                                              const VkImageCreateInfo* info,
                                              const VkAllocationCallbacks*,
@@ -131,6 +144,20 @@ class VulkanEtc2Test : public ::testing::TestWithParam<bool> {
     active->last_image = *info;
     *image = Handle<VkImage>(active->next++);
     return VK_SUCCESS;
+  }
+
+  static VkResult VKAPI_CALL HostCreateImageView(
+      VkDevice, const VkImageViewCreateInfo* info, const VkAllocationCallbacks*,
+      VkImageView*) {
+    active->last_view_format = info->format;
+    return VK_SUCCESS;
+  }
+
+  static void VKAPI_CALL HostImageRequirements(
+      VkDevice, VkImage, VkMemoryRequirements* requirements) {
+    const VkDeviceSize texels = VkDeviceSize{active->last_image.extent.width} *
+                                active->last_image.extent.height;
+    *requirements = {active->driver_expands ? texels * 4 : texels / 2, 16, 1};
   }
 
   static void VKAPI_CALL HostDestroyImage(VkDevice, VkImage,
@@ -219,6 +246,10 @@ class VulkanEtc2Test : public ::testing::TestWithParam<bool> {
          reinterpret_cast<PFN_vkVoidFunction>(HostCreateImage)},
         {"vkDestroyImage",
          reinterpret_cast<PFN_vkVoidFunction>(HostDestroyImage)},
+        {"vkCreateImageView",
+         reinterpret_cast<PFN_vkVoidFunction>(HostCreateImageView)},
+        {"vkGetImageMemoryRequirements",
+         reinterpret_cast<PFN_vkVoidFunction>(HostImageRequirements)},
         {"vkCreateBuffer",
          reinterpret_cast<PFN_vkVoidFunction>(HostCreateBuffer)},
         {"vkGetBufferMemoryRequirements",
@@ -249,6 +280,8 @@ class VulkanEtc2Test : public ::testing::TestWithParam<bool> {
   std::uintptr_t next = 100;
   VkPhysicalDeviceMemoryProperties memory_properties{};
   VkImageCreateInfo last_image{};
+  VkFormat last_view_format = VK_FORMAT_UNDEFINED;
+  bool driver_expands = false;
   std::uint32_t last_memory_type = UINT32_MAX;
   std::atomic<unsigned> map_calls{0};
   std::atomic<unsigned> unmap_calls{0};
@@ -434,6 +467,67 @@ TEST_P(VulkanEtc2Test, NativeSupportPassesThroughWithoutCpuUploads) {
   EXPECT_EQ(last_image.extent.width, 4U);
   EXPECT_EQ(recorded.at(command), source.buffer);
   EXPECT_FALSE(emulation->HasPendingUploads());
+}
+
+TEST_P(VulkanEtc2Test, KeepsOpaqueTexturesCompressedAsBc7) {
+  Start(true, nullptr, true);
+  constexpr VkFormat kOpaque = VK_FORMAT_ETC2_R8G8B8_UNORM_BLOCK;
+  const auto source = CreateSource(2 * 3 * 8);
+  for (int index = 0; index < 2 * 3 * 8; ++index) {
+    source.data[index] = static_cast<std::uint8_t>(index * 37);
+  }
+  const auto image = CreateImage(6, 10, 1, 1, kOpaque);
+  EXPECT_EQ(last_image.format, VK_FORMAT_BC7_UNORM_BLOCK);
+  EXPECT_EQ(ViewFormat(image, VK_FORMAT_ETC2_R8G8B8_SRGB_BLOCK),
+            VK_FORMAT_BC7_SRGB_BLOCK);
+  const auto command = Handle<VkCommandBuffer>(10);
+  Record(command, source, image, 6, 10);
+  emulation->PrepareSubmit(&command, 1);
+  std::vector<std::uint8_t> expected(2 * 3 * 16);
+  EtcDecodeJob job;
+  job.source = source.data;
+  job.source_bytes = 2 * 3 * 8;
+  job.width = 6;
+  job.height = 10;
+  job.destination = expected.data();
+  job.destination_bytes = expected.size();
+  job.bc7 = true;
+  DecodeEtcJobs(&job, 1, 1);
+  ASSERT_TRUE(job.ok);
+  EXPECT_EQ(Output(command), expected);
+
+  const auto translucent = CreateImage(6, 10);
+  EXPECT_EQ(last_image.format, VK_FORMAT_R8G8B8A8_UNORM);
+  EXPECT_EQ(ViewFormat(translucent, VK_FORMAT_ETC2_R8G8B8A8_UNORM_BLOCK),
+            VK_FORMAT_R8G8B8A8_UNORM);
+}
+
+TEST_P(VulkanEtc2Test, ReplacesOnlyTheOpaqueTexturesOfADriverThatExpandsEtc2) {
+  constexpr VkFormat kOpaque = VK_FORMAT_ETC2_R8G8B8_SRGB_BLOCK;
+  constexpr VkFormat kTranslucent = VK_FORMAT_ETC2_R8G8B8A8_SRGB_BLOCK;
+  Start(false, nullptr, true);
+  CreateImage(8, 8, 1, 1, kOpaque);
+  EXPECT_EQ(last_image.format, kOpaque);
+
+  driver_expands = true;
+  Start(false, nullptr, true);
+  auto image = CreateImage(8, 8, 1, 1, kOpaque);
+  EXPECT_EQ(last_image.format, VK_FORMAT_BC7_SRGB_BLOCK);
+  EXPECT_EQ(ViewFormat(image, kOpaque), VK_FORMAT_BC7_SRGB_BLOCK);
+  image = CreateImage(8, 8, 1, 1, kTranslucent);
+  EXPECT_EQ(last_image.format, kTranslucent);
+  EXPECT_EQ(ViewFormat(image, kTranslucent), kTranslucent);
+
+  Start(false, nullptr, false);
+  CreateImage(8, 8, 1, 1, kOpaque);
+  EXPECT_EQ(last_image.format, kOpaque);
+  Start(false, "4", true);
+  CreateImage(8, 8, 1, 1, kOpaque);
+  EXPECT_EQ(last_image.format, kOpaque);
+  setenv("MOCKTAIL_BC7_TEXTURES", "0", 1);
+  Start(false, nullptr, true);
+  CreateImage(8, 8, 1, 1, kOpaque);
+  EXPECT_EQ(last_image.format, kOpaque);
 }
 
 INSTANTIATE_TEST_SUITE_P(HostMemory, VulkanEtc2Test, ::testing::Bool());
