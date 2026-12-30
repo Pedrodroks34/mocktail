@@ -174,10 +174,17 @@ TEST_F(Etc2Bc7CacheTest, DecodingGivesTheSameBlocksWithAndWithoutIt) {
   for (unsigned seed = 0; seed < 6; ++seed) {
     sources.push_back(Bytes(kBlocks * 8, 100 + seed % 4));
   }
+  // Two with alpha that only differ in the second half.
+  sources.push_back(Bytes(kBlocks * 16, 200));
+  sources.push_back(sources.back());
+  sources.back().back() ^= 1;
   const auto decode = [&sources](Etc2Bc7Cache* cache, std::size_t* cached) {
     std::vector<std::uint8_t> out(sources.size() * kBlocks * 16);
     std::vector<EtcDecodeJob> jobs(sources.size());
     for (std::size_t index = 0; index < jobs.size(); ++index) {
+      jobs[index].format = sources[index].size() == kBlocks * 16
+                               ? EtcFormat::kEtc2Rgba8
+                               : EtcFormat::kEtc2Rgb8;
       jobs[index].source = sources[index].data();
       jobs[index].source_bytes = sources[index].size();
       jobs[index].width = kSize;

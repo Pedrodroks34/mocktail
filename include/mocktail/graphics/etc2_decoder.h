@@ -43,7 +43,8 @@ struct EtcDecodeJob {
   std::uint32_t height = 0;
   std::uint8_t* destination = nullptr;
   std::size_t destination_bytes = 0;
-  // Write BC7 blocks instead of texels. Only for kEtc2Rgb8.
+  // Write BC7 blocks instead of texels. Only for kEtc2Rgb8 and
+  // kEtc2Rgba8.
   bool bc7 = false;
   bool ok = false;
   // Set by DecodeEtcJobs.

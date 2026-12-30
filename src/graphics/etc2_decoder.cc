@@ -192,6 +192,17 @@ std::array<std::uint8_t, 8> AlphaPalette(const std::uint8_t* b) {
   return palette;
 }
 
+void DecodeRgbaBlock(const std::uint8_t* b,
+                     std::array<std::uint8_t, 64>* out) {
+  DecodeRgbBlock(b + 8, false, out);
+  const auto palette = AlphaPalette(b);
+  const std::uint64_t indices = EacIndices(b);
+  for (int texel = 0; texel < 16; ++texel) {
+    (*out)[static_cast<std::size_t>(texel) * 4 + 3] =
+        palette[EacIndex(indices, texel)];
+  }
+}
+
 std::array<std::uint16_t, 8> R11Palette(const std::uint8_t* b,
                                         bool is_signed) {
   std::array<std::uint16_t, 8> palette;
@@ -249,7 +260,8 @@ bool ImageFits(EtcFormat format, const std::uint8_t* source,
                std::uint32_t height, const std::uint8_t* destination,
                std::size_t destination_bytes, bool bc7) {
   if (source == nullptr || destination == nullptr || width == 0 ||
-      height == 0 || (bc7 && format != EtcFormat::kEtc2Rgb8)) {
+      height == 0 || (bc7 && format != EtcFormat::kEtc2Rgb8 &&
+                       format != EtcFormat::kEtc2Rgba8)) {
     return false;
   }
   const std::uint64_t blocks_wide = (static_cast<std::uint64_t>(width) + 3) / 4;
@@ -307,7 +319,8 @@ struct DecodeBandQueue {
       const DecodeBand& band = bands[index];
       EtcDecodeJob& job = *band.job;
       if (band.work == BandWork::kLoad) {
-        job.key = Etc2Bc7Cache::Hash(job.source, Bc7JobBlocks(job) * 8);
+        job.key = Etc2Bc7Cache::Hash(
+            job.source, Bc7JobBlocks(job) * EtcBlockBytes(job.format));
         job.cached = cache->Load(job.key, job.destination,
                                  Bc7JobBlocks(job) * kBc7BlockBytes);
         continue;
@@ -481,7 +494,8 @@ void DecodeEtcJobs(EtcDecodeJob* jobs, std::size_t count,
 
 // About six in ten blocks of a game's textures repeat an earlier one.
 struct RecentBlock {
-  std::uint64_t key = 0;
+  std::uint64_t alpha = 0;
+  std::uint64_t color = 0;
   std::uint8_t bc7[kBc7BlockBytes] = {};
   bool used = false;
 };
@@ -517,13 +531,28 @@ bool DecodeEtcImageBlockRows(EtcFormat format, const std::uint8_t* source,
       const std::uint8_t* block =
           source + (by * blocks_wide + bx) * block_bytes;
       if (bc7) {
-        std::uint64_t key;
-        std::memcpy(&key, block, sizeof(key));
-        RecentBlock& recent = recent_blocks[(key * kHashFactor) >> 52];
-        if (!recent.used || recent.key != key) {
-          DecodeRgbBlock(block, false, &rgba);
-          TranscodeEtc2RgbBlockToBc7(block, rgba.data(), recent.bc7);
-          recent.key = key;
+        const bool has_alpha = format == EtcFormat::kEtc2Rgba8;
+        // An alpha block with base 255 and no contrast is opaque.
+        std::uint8_t alpha_bytes[8] = {255};
+        if (has_alpha) {
+          std::memcpy(alpha_bytes, block, sizeof(alpha_bytes));
+        }
+        std::uint64_t alpha;
+        std::uint64_t color;
+        std::memcpy(&alpha, alpha_bytes, sizeof(alpha));
+        std::memcpy(&color, block + block_bytes - 8, sizeof(color));
+        const std::uint64_t mixed = color ^ ((alpha * kHashFactor) >> 7);
+        RecentBlock& recent = recent_blocks[(mixed * kHashFactor) >> 52];
+        if (!recent.used || recent.alpha != alpha || recent.color != color) {
+          if (has_alpha) {
+            DecodeRgbaBlock(block, &rgba);
+            TranscodeEtc2RgbaBlockToBc7(block, rgba.data(), recent.bc7);
+          } else {
+            DecodeRgbBlock(block, false, &rgba);
+            TranscodeEtc2RgbBlockToBc7(block, rgba.data(), recent.bc7);
+          }
+          recent.alpha = alpha;
+          recent.color = color;
           recent.used = true;
         }
         std::memcpy(destination + (by * blocks_wide + bx) * kBc7BlockBytes,
@@ -533,15 +562,10 @@ bool DecodeEtcImageBlockRows(EtcFormat format, const std::uint8_t* source,
       std::array<std::uint8_t, 64> texels;  // Row-major.
       if (format == EtcFormat::kEtc2Rgb8 || format == EtcFormat::kEtc2Rgb8A1 ||
           format == EtcFormat::kEtc2Rgba8) {
-        const bool has_alpha = format == EtcFormat::kEtc2Rgba8;
-        DecodeRgbBlock(has_alpha ? block + 8 : block,
-                       format == EtcFormat::kEtc2Rgb8A1, &rgba);
-        if (has_alpha) {
-          const auto palette = AlphaPalette(block);
-          const std::uint64_t indices = EacIndices(block);
-          for (int texel = 0; texel < 16; ++texel) {
-            rgba[texel * 4 + 3] = palette[EacIndex(indices, texel)];
-          }
+        if (format == EtcFormat::kEtc2Rgba8) {
+          DecodeRgbaBlock(block, &rgba);
+        } else {
+          DecodeRgbBlock(block, format == EtcFormat::kEtc2Rgb8A1, &rgba);
         }
         for (int texel = 0; texel < 16; ++texel) {
           std::memcpy(texels.data() + ((texel & 3) * 4 + (texel >> 2)) * 4,

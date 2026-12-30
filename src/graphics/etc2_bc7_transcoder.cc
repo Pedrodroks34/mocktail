@@ -37,31 +37,40 @@ struct Mode {
   PBits pbits;
 };
 constexpr Mode kMode1 = {3, 6, PBits::kPerSubset};
-constexpr Mode kMode3 = {2, 7, PBits::kPerEndpoint};
 // Mode 5 gives one channel its own endpoints and indices.
 constexpr Mode kMode5 = {2, 7, PBits::kNone};
 constexpr Mode kMode5Channel = {2, 8, PBits::kNone};
+// Mode 4 does the same with a finer alpha and a coarser colour.
+constexpr Mode kMode4 = {2, 5, PBits::kNone};
+constexpr Mode kMode4Alpha = {3, 6, PBits::kNone};
 // The p-bit is also the lowest bit of the alpha, which has to be 255.
 constexpr Mode kMode6 = {4, 7, PBits::kOnes};
+constexpr Mode kMode6Alpha = {4, 7, PBits::kPerEndpoint};
+constexpr Mode kMode7 = {2, 5, PBits::kPerEndpoint};
 
 // Squared error over a block at which no other mode is tried: under one level
 // per channel.
 constexpr float kGoodEnough = 100;
+// How much a wrong alpha counts next to a wrong colour. Texels that should be
+// clear or solid show it most.
+float AlphaWeight(float alpha) {
+  return alpha > 0.0F && alpha < 255.0F ? 4.0F : 64.0F;
+}
 // The same for the fast path, about two levels.
 constexpr int kFastError = 192;
 
 // Colours to fit and how many texels of the subset have each. Four are enough
 // for all but planar blocks, which take one per texel. The unused ones weigh 0,
 // so that every loop has a fixed length and vectorizes.
-template <int N>
+template <int N, int C = 3>
 struct Colors {
-  alignas(32) float color[3][N];
+  alignas(32) float color[C][N];
   alignas(32) float weight[N];
 };
 
 struct Fit {
   float error = 1e30F;
-  int endpoint[2][3];  // Quantized, without the p-bit.
+  int endpoint[2][4];  // Quantized, without the p-bit.
   int pbit[2];
   alignas(32) std::array<int, 16> index;  // By colour, and then by texel.
 };
@@ -75,13 +84,15 @@ int Interpolate(int a, int b, int weight) {
 }
 
 // Rounds a colour to the nearest value whose lowest bit is the p-bit.
-float Quantize(const float* color, const Mode& mode, int pbit, int* out) {
+template <int C>
+float Quantize(const float (&color)[C], const Mode& mode, int pbit,
+               int* out) {
   const int step = mode.pbits == PBits::kNone ? 1 : 2;
   const int bits = mode.endpoint_bits + step - 1;
   const float scale = static_cast<float>((1 << bits) - 1) / 255.0F;
   const float inverse = 1.0F / static_cast<float>(step);
   float error = 0;
-  for (int c = 0; c < 3; ++c) {
+  for (int c = 0; c < C; ++c) {
     const float target = std::clamp(color[c], 0.0F, 255.0F);
     const int value = std::clamp(
         static_cast<int>((target * scale - static_cast<float>(pbit)) *
@@ -96,17 +107,24 @@ float Quantize(const float* color, const Mode& mode, int pbit, int* out) {
   return error;
 }
 
-template <int N>
-void TryEndpoints(const Colors<N>& colors, const Mode& mode,
-                  const float (*ends)[3], Fit* best) {
+template <int N, int C>
+void TryEndpoints(const Colors<N, C>& colors, const Mode& mode,
+                  const float (*ends)[C], Fit* best) {
   Fit fit;
-  int choice[2][2][3];
+  int choice[2][2][C];
   float cost[2][2];
   for (int end = 0; end < 2; ++end) {
     for (int pbit = 0; pbit < 2; ++pbit) {
       cost[end][pbit] = Quantize(ends[end], mode, pbit, choice[end][pbit]);
     }
     fit.pbit[end] = cost[end][1] < cost[end][0] ? 1 : 0;
+    if constexpr (C == 4) {
+      // Only one of the p-bits can hold a clear or an opaque alpha exactly.
+      const float alpha = ends[end][3];
+      fit.pbit[end] = alpha < 0.5F     ? 0
+                      : alpha > 254.5F ? 1
+                                       : fit.pbit[end];
+    }
   }
   if (mode.pbits == PBits::kPerSubset) {
     fit.pbit[0] = fit.pbit[1] =
@@ -116,9 +134,9 @@ void TryEndpoints(const Colors<N>& colors, const Mode& mode,
   } else if (mode.pbits == PBits::kNone) {
     fit.pbit[0] = fit.pbit[1] = 0;
   }
-  int full[2][3];
+  int full[2][C];
   for (int end = 0; end < 2; ++end) {
-    for (int c = 0; c < 3; ++c) {
+    for (int c = 0; c < C; ++c) {
       fit.endpoint[end][c] = choice[end][fit.pbit[end]][c];
       full[end][c] =
           mode.pbits == PBits::kNone
@@ -127,11 +145,11 @@ void TryEndpoints(const Colors<N>& colors, const Mode& mode,
                        mode.endpoint_bits + 1);
     }
   }
-  float start[3];
-  float axis[3];
+  float start[C];
+  float axis[C];
   float length = 0;
   float origin = 0;
-  for (int c = 0; c < 3; ++c) {
+  for (int c = 0; c < C; ++c) {
     start[c] = static_cast<float>(full[0][c]);
     axis[c] = static_cast<float>(full[1][c] - full[0][c]);
     length += axis[c] * axis[c];
@@ -142,20 +160,21 @@ void TryEndpoints(const Colors<N>& colors, const Mode& mode,
   const float weight_step = 64.0F / last;
   float error = 0;
   for (int t = 0; t < N; ++t) {
-    const float along =
-        (colors.color[0][t] * axis[0] + colors.color[1][t] * axis[1] +
-         colors.color[2][t] * axis[2] - origin) *
-        step;
+    float along = -origin;
+    for (int c = 0; c < C; ++c) {
+      along += colors.color[c][t] * axis[c];
+    }
+    along *= step;
     const float inside = along > 0.0F ? (along < last ? along : last) : 0.0F;
     const int level = static_cast<int>(inside + 0.5F);
     // Matches the BC7 weight tables for two, three and four index bits.
     const float weight = static_cast<float>(
         static_cast<int>(static_cast<float>(level) * weight_step + 0.5F));
     float texel_error = 0;
-    for (int c = 0; c < 3; ++c) {
+    for (int c = 0; c < C; ++c) {
       const float value = start[c] + axis[c] * weight * (1.0F / 64.0F);
       const float delta = colors.color[c][t] - value;
-      texel_error += delta * delta;
+      texel_error += delta * delta * (c == 3 ? AlphaWeight(colors.color[3][t]) : 1.0F);
     }
     fit.index[t] = level;
     error += texel_error * colors.weight[t];
@@ -167,15 +186,15 @@ void TryEndpoints(const Colors<N>& colors, const Mode& mode,
 }
 
 // Least squares: the endpoints that suit the current indices best.
-template <int N>
-bool Refine(const Colors<N>& colors, const Mode& mode, const Fit& fit,
-            float (*ends)[3]) {
+template <int N, int C>
+bool Refine(const Colors<N, C>& colors, const Mode& mode, const Fit& fit,
+            float (*ends)[C]) {
   const float scale = 1.0F / static_cast<float>((1 << mode.index_bits) - 1);
   float aa = 0;
   float ab = 0;
   float bb = 0;
-  float ax[3] = {};
-  float bx[3] = {};
+  float ax[C] = {};
+  float bx[C] = {};
   for (int t = 0; t < N; ++t) {
     const float b = static_cast<float>(fit.index[t]) * scale;
     const float weighted_b = b * colors.weight[t];
@@ -183,7 +202,7 @@ bool Refine(const Colors<N>& colors, const Mode& mode, const Fit& fit,
     aa += weighted_a * (1.0F - b);
     ab += weighted_a * b;
     bb += weighted_b * b;
-    for (int c = 0; c < 3; ++c) {
+    for (int c = 0; c < C; ++c) {
       ax[c] += weighted_a * colors.color[c][t];
       bx[c] += weighted_b * colors.color[c][t];
     }
@@ -192,7 +211,7 @@ bool Refine(const Colors<N>& colors, const Mode& mode, const Fit& fit,
   if (determinant < 1e-4F) {
     return false;
   }
-  for (int c = 0; c < 3; ++c) {
+  for (int c = 0; c < C; ++c) {
     ends[0][c] = (ax[c] * bb - bx[c] * ab) / determinant;
     ends[1][c] = (bx[c] * aa - ax[c] * ab) / determinant;
   }
@@ -200,77 +219,79 @@ bool Refine(const Colors<N>& colors, const Mode& mode, const Fit& fit,
 }
 
 // The colours furthest apart along the subset's main direction.
-template <int N>
-void InitialEnds(const Colors<N>& colors, float (*ends)[3]) {
+template <int N, int C>
+void InitialEnds(const Colors<N, C>& colors, float (*ends)[C]) {
   float count = 0;
-  float mean[3] = {};
+  float mean[C] = {};
   for (int t = 0; t < N; ++t) {
     count += colors.weight[t];
-    for (int c = 0; c < 3; ++c) {
+    for (int c = 0; c < C; ++c) {
       mean[c] += colors.color[c][t] * colors.weight[t];
     }
   }
   for (float& value : mean) {
     value /= count;
   }
-  float rr = 0;
-  float gg = 0;
-  float bb = 0;
-  float rg = 0;
-  float rb = 0;
-  float gb = 0;
-  for (int t = 0; t < N; ++t) {
-    const float r = colors.color[0][t] - mean[0];
-    const float g = colors.color[1][t] - mean[1];
-    const float b = colors.color[2][t] - mean[2];
-    rr += r * r * colors.weight[t];
-    gg += g * g * colors.weight[t];
-    bb += b * b * colors.weight[t];
-    rg += r * g * colors.weight[t];
-    rb += r * b * colors.weight[t];
-    gb += g * b * colors.weight[t];
+  float covariance[C][C];
+  for (int a = 0; a < C; ++a) {
+    for (int b = a; b < C; ++b) {
+      float sum = 0;
+      for (int t = 0; t < N; ++t) {
+        sum += (colors.color[a][t] - mean[a]) * (colors.color[b][t] - mean[b]) *
+               colors.weight[t];
+      }
+      covariance[a][b] = covariance[b][a] = sum;
+    }
   }
-  const float covariance[3][3] = {{rr, rg, rb}, {rg, gg, gb}, {rb, gb, bb}};
-  const int widest = gg >= rr ? (gg >= bb ? 1 : 2) : (rr >= bb ? 0 : 2);
-  float axis[3] = {covariance[widest][0], covariance[widest][1],
-                   covariance[widest][2]};
+  int widest = 0;
+  for (int c = 1; c < C; ++c) {
+    widest = covariance[c][c] > covariance[widest][widest] ? c : widest;
+  }
+  float axis[C];
+  std::copy(covariance[widest], covariance[widest] + C, axis);
   for (int round = 0; round < 3; ++round) {
-    float next[3];
+    float next[C];
     float largest = 1e-6F;
-    for (int a = 0; a < 3; ++a) {
-      next[a] = covariance[a][0] * axis[0] + covariance[a][1] * axis[1] +
-                covariance[a][2] * axis[2];
+    for (int a = 0; a < C; ++a) {
+      next[a] = 0;
+      for (int b = 0; b < C; ++b) {
+        next[a] += covariance[a][b] * axis[b];
+      }
       largest = std::max(largest, std::fabs(next[a]));
     }
-    for (int a = 0; a < 3; ++a) {
+    for (int a = 0; a < C; ++a) {
       axis[a] = next[a] / largest;
     }
   }
-  const float length =
-      axis[0] * axis[0] + axis[1] * axis[1] + axis[2] * axis[2];
+  float length = 0;
+  for (const float value : axis) {
+    length += value * value;
+  }
   float first = 0;
   float last = 0;
   if (length > 1e-6F) {
     for (int t = 0; t < N; ++t) {
-      const float along = ((colors.color[0][t] - mean[0]) * axis[0] +
-                           (colors.color[1][t] - mean[1]) * axis[1] +
-                           (colors.color[2][t] - mean[2]) * axis[2]) *
-                          (colors.weight[t] > 0 ? 1.0F : 0.0F);
+      float along = 0;
+      for (int c = 0; c < C; ++c) {
+        along += (colors.color[c][t] - mean[c]) * axis[c];
+      }
+      along *= colors.weight[t] > 0 ? 1.0F : 0.0F;
       first = along < first ? along : first;
       last = along > last ? along : last;
     }
     first /= length;
     last /= length;
   }
-  for (int c = 0; c < 3; ++c) {
+  for (int c = 0; c < C; ++c) {
     ends[0][c] = mean[c] + first * axis[c];
     ends[1][c] = mean[c] + last * axis[c];
   }
 }
 
-template <int N>
-Fit FitSubset(const Colors<N>& colors, const Mode& mode, const float (*start)[3]) {
-  float ends[2][3];
+template <int N, int C>
+Fit FitSubset(const Colors<N, C>& colors, const Mode& mode,
+              const float (*start)[C]) {
+  float ends[2][C];
   std::memcpy(ends, start, sizeof(ends));
   Fit best;
   TryEndpoints(colors, mode, ends, &best);
@@ -327,13 +348,10 @@ void WriteTwoSubsets(const Mode& mode, int partition, Fit* fits,
   FixAnchor(&fits[0], 0, static_cast<std::uint16_t>(~second), mode.index_bits);
   FixAnchor(&fits[1], anchor, second, mode.index_bits);
   BitWriter bits;
-  if (mode.pbits == PBits::kPerSubset) {
-    bits.Write(2, 2);
-  } else {
-    bits.Write(8, 4);
-  }
+  const bool alpha = &mode == &kMode7;
+  bits.Write(alpha ? 128 : 2, alpha ? 8 : 2);
   bits.Write(static_cast<std::uint32_t>(partition), 6);
-  for (int c = 0; c < 3; ++c) {
+  for (int c = 0; c < (alpha ? 4 : 3); ++c) {
     for (int subset = 0; subset < 2; ++subset) {
       for (int end = 0; end < 2; ++end) {
         bits.Write(static_cast<std::uint32_t>(fits[subset].endpoint[end][c]),
@@ -358,28 +376,26 @@ void WriteMode6(Fit* fit, std::uint8_t* out) {
   FixAnchor(fit, 0, 0xffff, kMode6.index_bits);
   BitWriter bits;
   bits.Write(64, 7);
-  for (int c = 0; c < 3; ++c) {
+  for (int c = 0; c < 4; ++c) {
     bits.Write(static_cast<std::uint32_t>(fit->endpoint[0][c]), 7);
     bits.Write(static_cast<std::uint32_t>(fit->endpoint[1][c]), 7);
   }
-  bits.Write(127, 7);
-  bits.Write(127, 7);
-  bits.Write(1, 1);
-  bits.Write(1, 1);
+  bits.Write(static_cast<std::uint32_t>(fit->pbit[0]), 1);
+  bits.Write(static_cast<std::uint32_t>(fit->pbit[1]), 1);
   for (int t = 0; t < 16; ++t) {
     bits.Write(static_cast<std::uint32_t>(fit->index[t]), t == 0 ? 3 : 4);
   }
   bits.Store(out);
 }
 
-// `channel` is stored where the alpha would be, and the opaque alpha in its
-// place.
+// `channel` is stored where the alpha would be, and the alpha, if it is another
+// channel, in its place.
 void WriteMode5(int channel, Fit* color, Fit* single, std::uint8_t* out) {
   FixAnchor(color, 0, 0xffff, kMode5.index_bits);
   FixAnchor(single, 0, 0xffff, kMode5Channel.index_bits);
   BitWriter bits;
   bits.Write(32, 6);
-  bits.Write(static_cast<std::uint32_t>(channel + 1), 2);
+  bits.Write(static_cast<std::uint32_t>((channel + 1) & 3), 2);
   for (int c = 0; c < 3; ++c) {
     bits.Write(static_cast<std::uint32_t>(color->endpoint[0][c]), 7);
     bits.Write(static_cast<std::uint32_t>(color->endpoint[1][c]), 7);
@@ -390,6 +406,26 @@ void WriteMode5(int channel, Fit* color, Fit* single, std::uint8_t* out) {
     for (int t = 0; t < 16; ++t) {
       bits.Write(static_cast<std::uint32_t>(fit->index[t]), t == 0 ? 1 : 2);
     }
+  }
+  bits.Store(out);
+}
+
+void WriteMode4(Fit* color, Fit* alpha, std::uint8_t* out) {
+  FixAnchor(color, 0, 0xffff, kMode4.index_bits);
+  FixAnchor(alpha, 0, 0xffff, kMode4Alpha.index_bits);
+  BitWriter bits;
+  bits.Write(16, 8);
+  for (int c = 0; c < 3; ++c) {
+    bits.Write(static_cast<std::uint32_t>(color->endpoint[0][c]), 5);
+    bits.Write(static_cast<std::uint32_t>(color->endpoint[1][c]), 5);
+  }
+  bits.Write(static_cast<std::uint32_t>(alpha->endpoint[0][0]), 6);
+  bits.Write(static_cast<std::uint32_t>(alpha->endpoint[1][0]), 6);
+  for (int t = 0; t < 16; ++t) {
+    bits.Write(static_cast<std::uint32_t>(color->index[t]), t == 0 ? 1 : 2);
+  }
+  for (int t = 0; t < 16; ++t) {
+    bits.Write(static_cast<std::uint32_t>(alpha->index[t]), t == 0 ? 2 : 3);
   }
   bits.Store(out);
 }
@@ -429,9 +465,9 @@ constexpr int CountBits(unsigned bits) {
 }
 
 // The texels of each colour of a block, row-major.
-template <int N>
+template <int N, int C = 3>
 struct Block {
-  Colors<N> colors;
+  Colors<N, C> colors;
   std::uint16_t mask[N];
 };
 
@@ -439,14 +475,14 @@ const std::uint8_t* TexelAt(const std::uint8_t* rgba, int t) {
   return rgba + ((t & 3) * 4 + (t >> 2)) * 4;
 }
 
-template <int N>
+template <int N, int C>
 void SetColor(const std::uint8_t* rgba, int index, std::uint16_t mask,
-              Block<N>* block) {
+              Block<N, C>* block) {
   block->mask[index] = mask;
   block->colors.weight[index] = static_cast<float>(CountBits(mask));
   const std::uint8_t* color =
       TexelAt(rgba, mask != 0 ? __builtin_ctz(mask) : 0);
-  for (int c = 0; c < 3; ++c) {
+  for (int c = 0; c < C; ++c) {
     block->colors.color[c][index] = color[c];
   }
 }
@@ -458,8 +494,8 @@ struct Best {
   Fit fits[2];
 };
 
-template <int N>
-void SetTexelIndices(const Block<N>& block, std::uint16_t subset, Fit* fit) {
+template <int N, int C>
+void SetTexelIndices(const Block<N, C>& block, std::uint16_t subset, Fit* fit) {
   std::array<int, 16> index{};
   for (int color = 0; color < N; ++color) {
     for (unsigned mask = block.mask[color] & subset; mask != 0;
@@ -471,12 +507,13 @@ void SetTexelIndices(const Block<N>& block, std::uint16_t subset, Fit* fit) {
 }
 
 // `halves` holds the colours of each subset, or twice the block's.
-template <int N>
-void TryPartition(const Block<N>* const (&halves)[2], int partition,
+template <int N, int C>
+void TryPartition(const Block<N, C>* const (&halves)[2], int partition,
                   Best* best) {
+  const Mode& mode = C == 4 ? kMode7 : kMode1;
   const std::uint16_t second = kPartitions[partition];
-  Colors<N> colors[2] = {halves[0]->colors, halves[1]->colors};
-  float ends[2][2][3];
+  Colors<N, C> colors[2] = {halves[0]->colors, halves[1]->colors};
+  float ends[2][2][C];
   for (int subset = 0; subset < 2; ++subset) {
     const unsigned texels = subset == 0 ? ~second & 0xffff : second;
     for (int color = 0; color < N; ++color) {
@@ -485,60 +522,67 @@ void TryPartition(const Block<N>* const (&halves)[2], int partition,
     }
     InitialEnds(colors[subset], ends[subset]);
   }
-  for (const Mode* mode : {&kMode1}) {
-    Fit fits[2];
-    fits[0] = FitSubset(colors[0], *mode, ends[0]);
-    if (fits[0].error >= best->error) {
-      continue;
-    }
-    fits[1] = FitSubset(colors[1], *mode, ends[1]);
-    const float error = fits[0].error + fits[1].error;
-    if (error < best->error) {
-      best->error = error;
-      best->mode = mode;
-      best->partition = partition;
-      best->fits[0] = fits[0];
-      best->fits[1] = fits[1];
-    }
-    if (best->error <= kGoodEnough) {
-      return;
-    }
+  Fit fits[2];
+  fits[0] = FitSubset(colors[0], mode, ends[0]);
+  if (fits[0].error >= best->error) {
+    return;
+  }
+  fits[1] = FitSubset(colors[1], mode, ends[1]);
+  const float error = fits[0].error + fits[1].error;
+  if (error < best->error) {
+    best->error = error;
+    best->mode = &mode;
+    best->partition = partition;
+    best->fits[0] = fits[0];
+    best->fits[1] = fits[1];
   }
 }
 
-template <int N>
-void TryWhole(const Colors<N>& colors, Best* best) {
-  float ends[2][3];
+template <int N, int C>
+void TryWhole(const Colors<N, C>& colors, Best* best) {
+  float ends[2][C];
   InitialEnds(colors, ends);
-  const Fit fit = FitSubset(colors, kMode6, ends);
+  Fit fit = FitSubset(colors, C == 4 ? kMode6Alpha : kMode6, ends);
   if (fit.error < best->error) {
+    if constexpr (C == 3) {
+      fit.endpoint[0][3] = fit.endpoint[1][3] = 127;
+    }
     best->error = fit.error;
     best->mode = &kMode6;
     best->fits[0] = fit;
   }
 }
 
-template <int N>
-void TryChannelApart(const Colors<N>& colors, int channel, Best* best) {
-  Colors<N> color = colors;
-  Colors<N> single = colors;
-  std::fill(color.color[channel], color.color[channel] + N, 255.0F);
+template <int N, int C>
+void TryChannelApart(const Colors<N, C>& colors, int channel, Best* best,
+                     const Mode& mode = kMode5,
+                     const Mode& channel_mode = kMode5Channel) {
+  Colors<N> color;
+  Colors<N> single{};
+  std::copy(colors.color[0], colors.color[0] + 3 * N, color.color[0]);
+  std::copy(colors.weight, colors.weight + N, color.weight);
+  std::copy(colors.weight, colors.weight + N, single.weight);
+  if (channel < 3) {
+    std::fill(color.color[channel], color.color[channel] + N, 255.0F);
+  } else {
+    for (int t = 0; t < N; ++t) {
+      single.weight[t] *= AlphaWeight(colors.color[channel][t]);
+    }
+  }
   std::copy(colors.color[channel], colors.color[channel] + N, single.color[0]);
-  std::fill(single.color[1], single.color[1] + N, 0.0F);
-  std::fill(single.color[2], single.color[2] + N, 0.0F);
   float ends[2][3];
   InitialEnds(color, ends);
   Fit fits[2];
-  fits[0] = FitSubset(color, kMode5, ends);
+  fits[0] = FitSubset(color, mode, ends);
   if (fits[0].error >= best->error) {
     return;
   }
   InitialEnds(single, ends);
-  fits[1] = FitSubset(single, kMode5Channel, ends);
+  fits[1] = FitSubset(single, channel_mode, ends);
   const float error = fits[0].error + fits[1].error;
   if (error < best->error) {
     best->error = error;
-    best->mode = &kMode5;
+    best->mode = &mode;
     best->partition = channel;
     best->fits[0] = fits[0];
     best->fits[1] = fits[1];
@@ -561,11 +605,11 @@ constexpr auto kInverse = [] {
   return inverse;
 }();
 
-// Tries the partitions closest to the split between a T or H block's colours.
-void TryClosestPartitions(const Block<4>& block, EtcMode mode, Best* best) {
-  // T sets its first colour apart, H its first pair.
-  const unsigned split =
-      mode == EtcMode::kT ? block.mask[0] : block.mask[0] | block.mask[1];
+// Tries the partitions closest to the split between a T or H block's colours,
+// given by the texels on one side of it.
+template <int N, int C>
+void TryClosestPartitions(const Block<N, C>& block, unsigned split,
+                          Best* best) {
   // Each subset can hold one line of colours, so the best split leaves the
   // least of one colour among the other.
   constexpr int kCandidates = 2;
@@ -593,14 +637,14 @@ void TryClosestPartitions(const Block<4>& block, EtcMode mode, Best* best) {
     if (best->error <= kGoodEnough || (rank > 0 && fewest[rank - 1] == 0)) {
       return;
     }
-    TryPartition<4>({&block, &block}, closest[rank], best);
+    TryPartition<N, C>({&block, &block}, closest[rank], best);
   }
 }
 
-template <int N>
-void Finish(const Block<N>* const (&halves)[2], Best* best,
+template <int N, int C>
+void Finish(const Block<N, C>* const (&halves)[2], Best* best,
             std::uint8_t* bc7) {
-  const bool split = best->mode == &kMode1 || best->mode == &kMode3;
+  const bool split = best->mode == &kMode1 || best->mode == &kMode7;
   const std::uint16_t second = split ? kPartitions[best->partition] : 0xffff;
   SetTexelIndices(*halves[0], split ? ~second & 0xffff : 0xffff,
                   &best->fits[0]);
@@ -611,6 +655,8 @@ void Finish(const Block<N>* const (&halves)[2], Best* best,
   SetTexelIndices(*halves[1], second, &best->fits[1]);
   if (split) {
     WriteTwoSubsets(*best->mode, best->partition, best->fits, bc7);
+  } else if (best->mode == &kMode4) {
+    WriteMode4(&best->fits[0], &best->fits[1], bc7);
   } else {
     WriteMode5(best->partition, &best->fits[0], &best->fits[1], bc7);
   }
@@ -737,10 +783,10 @@ void TranscodeEtc2RgbBlockToBc7(const std::uint8_t* block,
     TryWhole(texels.colors, &best);
     for (const int partition : {kLeftRight, kTopBottom}) {
       if (best.error > kGoodEnough) {
-        TryPartition<16>({&texels, &texels}, partition, &best);
+        TryPartition<16, 3>({&texels, &texels}, partition, &best);
       }
     }
-    Finish<16>({&texels, &texels}, &best, bc7);
+    Finish<16, 3>({&texels, &texels}, &best, bc7);
     return;
   }
   const unsigned high = Transpose((block[4] << 8) | block[5]);
@@ -757,8 +803,8 @@ void TranscodeEtc2RgbBlockToBc7(const std::uint8_t* block,
       SetColor(rgba, color, static_cast<std::uint16_t>(masks[color] & second),
                &halves[1]);
     }
-    TryPartition<4>({&halves[0], &halves[1]}, partition, &best);
-    Finish<4>({&halves[0], &halves[1]}, &best, bc7);
+    TryPartition<4, 3>({&halves[0], &halves[1]}, partition, &best);
+    Finish<4, 3>({&halves[0], &halves[1]}, &best, bc7);
     return;
   }
   Block<4> colors;
@@ -771,8 +817,49 @@ void TranscodeEtc2RgbBlockToBc7(const std::uint8_t* block,
       TryChannelApart(colors.colors, channel, &best);
     }
   }
-  TryClosestPartitions(colors, mode, &best);
-  Finish<4>({&colors, &colors}, &best, bc7);
+  // T sets its first colour apart, H its first pair.
+  TryClosestPartitions(
+      colors,
+      mode == EtcMode::kT ? colors.mask[0] : colors.mask[0] | colors.mask[1],
+      &best);
+  Finish<4, 3>({&colors, &colors}, &best, bc7);
+}
+
+void TranscodeEtc2RgbaBlockToBc7(const std::uint8_t* block,
+                                 const std::uint8_t* rgba, std::uint8_t* bc7) {
+  const std::uint8_t* const color = block + 8;
+  Block<16, 4> texels;
+  bool opaque = true;
+  for (int t = 0; t < 16; ++t) {
+    SetColor(rgba, t, static_cast<std::uint16_t>(1U << t), &texels);
+    opaque = opaque && texels.colors.color[3][t] == 255.0F;
+  }
+  if (opaque) {
+    TranscodeEtc2RgbBlockToBc7(color, rgba, bc7);
+    return;
+  }
+  Best best;
+  TryChannelApart(texels.colors, 3, &best);
+  if (best.error > kGoodEnough) {
+    TryWhole(texels.colors, &best);
+  }
+  if (best.error > kGoodEnough) {
+    TryChannelApart(texels.colors, 3, &best, kMode4, kMode4Alpha);
+  }
+  if (best.error > kGoodEnough) {
+    const EtcMode mode = ModeOf(color);
+    if (mode == EtcMode::kT || mode == EtcMode::kH) {
+      const unsigned high = Transpose((color[4] << 8) | color[5]);
+      const unsigned low = Transpose((color[6] << 8) | color[7]);
+      TryClosestPartitions(
+          texels, (mode == EtcMode::kT ? ~(high | low) : ~high) & 0xffff,
+          &best);
+    } else if (mode == EtcMode::kHalves) {
+      TryPartition<16, 4>({&texels, &texels},
+                          (color[3] & 1) != 0 ? kTopBottom : kLeftRight, &best);
+    }
+  }
+  Finish<16, 4>({&texels, &texels}, &best, bc7);
 }
 
 }  // namespace mocktail::graphics

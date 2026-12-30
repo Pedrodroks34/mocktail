@@ -67,45 +67,41 @@ Pixels DecodeBc7(const std::uint8_t* block) {
   while (mode < 8 && bits.Read(1) == 0) {
     ++mode;
   }
-  EXPECT_TRUE(mode == 1 || mode == 3 || mode == 5 || mode == 6) << mode;
+  EXPECT_TRUE(mode == 1 || (mode >= 3 && mode <= 7)) << mode;
   Pixels pixels{};
-  const bool split = mode == 1 || mode == 3;
+  const bool split = mode == 1 || mode == 3 || mode == 7;
+  const bool apart = mode == 4 || mode == 5;  // Alpha has its own indices.
   const int partition = split ? bits.Read(6) : 0;
-  const int rotation = mode == 5 ? bits.Read(2) : 0;
+  const int rotation = apart ? bits.Read(2) : 0;
+  if (mode == 4) {
+    EXPECT_EQ(bits.Read(1), 0);  // The alpha has the finer indices.
+  }
   const int second = split ? kPartitions[partition] : 0;
   const int anchor = split ? kAnchors[partition] : 0;
   const int subsets = split ? 2 : 1;
-  const int endpoint_bits = mode == 1 ? 6 : 7;
+  constexpr int kColorBits[8] = {0, 6, 0, 7, 5, 7, 7, 5};
+  constexpr int kAlphaBits[8] = {0, 0, 0, 0, 6, 8, 7, 5};
   int ends[2][2][4];
-  for (int c = 0; c < 3; ++c) {
+  for (int c = 0; c < 4; ++c) {
     for (int subset = 0; subset < subsets; ++subset) {
-      ends[subset][0][c] = bits.Read(endpoint_bits);
-      ends[subset][1][c] = bits.Read(endpoint_bits);
-    }
-  }
-  for (int subset = 0; subset < subsets; ++subset) {
-    for (int end = 0; end < 2; ++end) {
-      ends[subset][end][3] = 255;
-      if (mode == 5) {
-        ends[subset][end][3] = bits.Read(8);
-      } else if (mode == 6) {
-        ends[subset][end][3] = bits.Read(7);
+      for (int end = 0; end < 2; ++end) {
+        ends[subset][end][c] =
+            bits.Read(c == 3 ? kAlphaBits[mode] : kColorBits[mode]);
       }
     }
   }
   for (int subset = 0; subset < subsets; ++subset) {
     int pbit = 0;
     for (int end = 0; end < 2; ++end) {
-      if (mode != 5 && (mode != 1 || end == 0)) {
+      if (!apart && (mode != 1 || end == 0)) {
         pbit = bits.Read(1);
       }
       for (int c = 0; c < 4; ++c) {
+        const int width = c == 3 ? kAlphaBits[mode] : kColorBits[mode];
         int& value = ends[subset][end][c];
-        if (c == 3 && mode != 6) {
-          continue;
-        }
-        value = mode == 5 ? Widen(value, endpoint_bits)
-                          : Widen(value * 2 + pbit, endpoint_bits + 1);
+        value = width == 0 ? 255
+                : apart    ? Widen(value, width)
+                           : Widen(value * 2 + pbit, width + 1);
       }
     }
   }
@@ -114,14 +110,15 @@ Pixels DecodeBc7(const std::uint8_t* block) {
     const bool first = t == 0 || (split && t == anchor);
     const int index = bits.Read(index_bits - (first ? 1 : 0));
     const auto& end = ends[(second >> t) & 1];
-    for (int c = 0; c < (mode == 5 ? 3 : 4); ++c) {
+    for (int c = 0; c < (apart ? 3 : 4); ++c) {
       pixels[t][c] = Blend(end[0][c], end[1][c], index, index_bits);
     }
   }
-  if (mode == 5) {
+  if (apart) {
+    const int alpha_bits = mode == 4 ? 3 : 2;
     for (int t = 0; t < 16; ++t) {
-      pixels[t][3] =
-          Blend(ends[0][0][3], ends[0][1][3], bits.Read(t == 0 ? 1 : 2), 2);
+      const int index = bits.Read(alpha_bits - (t == 0 ? 1 : 0));
+      pixels[t][3] = Blend(ends[0][0][3], ends[0][1][3], index, alpha_bits);
       if (rotation != 0) {
         std::swap(pixels[t][3], pixels[t][rotation - 1]);
       }
@@ -131,23 +128,37 @@ Pixels DecodeBc7(const std::uint8_t* block) {
   return pixels;
 }
 
-// Returns the mean squared error per channel.
-double RoundTrip(const std::uint8_t* etc) {
+struct RoundTripped {
   std::array<std::uint8_t, 64> rgba;
-  EXPECT_TRUE(DecodeEtcImage(EtcFormat::kEtc2Rgb8, etc, 8, 4, 4, rgba.data(),
-                             rgba.size()));
+  Pixels bc7;
+};
+
+RoundTripped RoundTrip(EtcFormat format, const std::uint8_t* etc) {
+  RoundTripped result;
+  EXPECT_TRUE(DecodeEtcImage(format, etc, EtcBlockBytes(format), 4, 4,
+                             result.rgba.data(), result.rgba.size()));
   std::array<std::uint8_t, 64> columns;
   for (int t = 0; t < 16; ++t) {
-    std::memcpy(&columns[((t & 3) * 4 + (t >> 2)) * 4], &rgba[t * 4], 4);
+    std::memcpy(&columns[((t & 3) * 4 + (t >> 2)) * 4], &result.rgba[t * 4], 4);
   }
   std::array<std::uint8_t, kBc7BlockBytes> bc7;
-  TranscodeEtc2RgbBlockToBc7(etc, columns.data(), bc7.data());
-  const Pixels pixels = DecodeBc7(bc7.data());
+  if (format == EtcFormat::kEtc2Rgba8) {
+    TranscodeEtc2RgbaBlockToBc7(etc, columns.data(), bc7.data());
+  } else {
+    TranscodeEtc2RgbBlockToBc7(etc, columns.data(), bc7.data());
+  }
+  result.bc7 = DecodeBc7(bc7.data());
+  return result;
+}
+
+// Returns the mean squared error per channel.
+double RoundTrip(const std::uint8_t* etc) {
+  const RoundTripped block = RoundTrip(EtcFormat::kEtc2Rgb8, etc);
   double error = 0;
   for (int t = 0; t < 16; ++t) {
-    EXPECT_EQ(pixels[t][3], 255);
+    EXPECT_EQ(block.bc7[t][3], 255);
     for (int c = 0; c < 3; ++c) {
-      const int delta = pixels[t][c] - rgba[t * 4 + c];
+      const int delta = block.bc7[t][c] - block.rgba[t * 4 + c];
       error += delta * delta;
     }
   }
@@ -194,6 +205,98 @@ TEST(Etc2Bc7TranscoderTest, StaysCloseOnEveryKindOfBlock) {
     }
     EXPECT_LT(error / kBlocks, kLimit[kind]) << "kind " << kind;
   }
+}
+
+// Writes three bits per texel, the first one highest.
+void SetAlpha(int base, int contrast_and_table, const int (&indices)[16],
+              std::uint8_t* etc) {
+  std::uint64_t bits = 0;
+  for (const int index : indices) {
+    bits = bits << 3 | static_cast<std::uint64_t>(index);
+  }
+  etc[0] = static_cast<std::uint8_t>(base);
+  etc[1] = static_cast<std::uint8_t>(contrast_and_table);
+  for (int byte = 0; byte < 6; ++byte) {
+    etc[2 + byte] = static_cast<std::uint8_t>(bits >> (40 - byte * 8));
+  }
+}
+
+TEST(Etc2Bc7TranscoderTest, KeepsFlatAlphaExactly) {
+  for (int alpha = 0; alpha < 256; ++alpha) {
+    std::uint8_t etc[16] = {0, 0, 0, 0, 0, 0, 0, 0, 0x80, 0x40, 0xc0, 2};
+    SetAlpha(alpha, 0, {}, etc);
+    const RoundTripped block = RoundTrip(EtcFormat::kEtc2Rgba8, etc);
+    for (int t = 0; t < 16; ++t) {
+      EXPECT_EQ(block.bc7[t][3], alpha);
+    }
+  }
+}
+
+TEST(Etc2Bc7TranscoderTest, KeepsCutoutEdgesExactly) {
+  // Table 13 goes from -10 to +9: base 128 and contrast 15 reach 0 and 255.
+  std::uint32_t state = 7;
+  for (int round = 0; round < 2000; ++round) {
+    int indices[16];
+    std::uint8_t etc[16];
+    for (int& index : indices) {
+      state = state * 1664525 + 1013904223;
+      index = (state >> 24) & 1 ? 7 : 3;
+    }
+    for (int byte = 8; byte < 16; ++byte) {
+      state = state * 1664525 + 1013904223;
+      etc[byte] = static_cast<std::uint8_t>(state >> 24);
+    }
+    SetAlpha(128, 0xfd, indices, etc);
+    const RoundTripped block = RoundTrip(EtcFormat::kEtc2Rgba8, etc);
+    for (int t = 0; t < 16; ++t) {
+      ASSERT_TRUE(block.rgba[t * 4 + 3] == 0 || block.rgba[t * 4 + 3] == 255);
+      ASSERT_EQ(block.bc7[t][3], block.rgba[t * 4 + 3]) << round;
+    }
+  }
+}
+
+TEST(Etc2Bc7TranscoderTest, StaysCloseWithSoftAlpha) {
+  std::uint32_t state = 11;
+  double error[2] = {};
+  constexpr int kBlocks = 4000;
+  for (int block_index = 0; block_index < kBlocks; ++block_index) {
+    std::uint8_t etc[16];
+    for (std::uint8_t& byte : etc) {
+      state = state * 1664525 + 1013904223;
+      byte = static_cast<std::uint8_t>(state >> 24);
+    }
+    etc[1] = static_cast<std::uint8_t>((etc[1] & 0x0f) | 0x40);
+    // One base colour with weak contrast.
+    for (int c = 8; c < 11; ++c) {
+      etc[c] &= 0xf8;
+    }
+    etc[11] = static_cast<std::uint8_t>((etc[11] & 0x01) | 0x02);
+    const RoundTripped block = RoundTrip(EtcFormat::kEtc2Rgba8, etc);
+    for (int t = 0; t < 16; ++t) {
+      for (int c = 0; c < 4; ++c) {
+        const int delta = block.bc7[t][c] - block.rgba[t * 4 + c];
+        error[c == 3] += delta * delta / (c == 3 ? 16.0 : 48.0);
+      }
+    }
+  }
+  EXPECT_LT(error[0] / kBlocks, 20);
+  EXPECT_LT(error[1] / kBlocks, 20);
+}
+
+TEST(Etc2Bc7TranscoderTest, OpaqueAlphaGivesTheOpaqueBlock) {
+  std::uint8_t etc[16] = {255, 0, 0, 0, 0, 0, 0, 0,
+                          0x31, 0x92, 0x5b, 0x46, 0x12, 0x9c, 0x6e, 0xf1};
+  std::array<std::uint8_t, 2 * kBc7BlockBytes> bc7;
+  ASSERT_TRUE(DecodeEtcImageBlockRows(EtcFormat::kEtc2Rgba8, etc, 16, 4, 4, 0,
+                                      1, bc7.data(), 16, true));
+  ASSERT_TRUE(DecodeEtcImageBlockRows(EtcFormat::kEtc2Rgb8, etc + 8, 8, 4, 4, 0,
+                                      1, bc7.data() + 16, 16, true));
+  EXPECT_EQ(std::memcmp(bc7.data(), bc7.data() + 16, 16), 0);
+  // The same colour with another alpha is another block.
+  etc[0] = 0;
+  ASSERT_TRUE(DecodeEtcImageBlockRows(EtcFormat::kEtc2Rgba8, etc, 16, 4, 4, 0,
+                                      1, bc7.data(), 16, true));
+  EXPECT_EQ(DecodeBc7(bc7.data())[0][3], 0);
 }
 
 }  // namespace

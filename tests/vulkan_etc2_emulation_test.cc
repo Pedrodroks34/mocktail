@@ -469,42 +469,56 @@ TEST_P(VulkanEtc2Test, NativeSupportPassesThroughWithoutCpuUploads) {
   EXPECT_FALSE(emulation->HasPendingUploads());
 }
 
-TEST_P(VulkanEtc2Test, KeepsOpaqueTexturesCompressedAsBc7) {
+TEST_P(VulkanEtc2Test, KeepsColorTexturesCompressedAsBc7) {
   Start(true, nullptr, true);
-  constexpr VkFormat kOpaque = VK_FORMAT_ETC2_R8G8B8_UNORM_BLOCK;
-  const auto source = CreateSource(2 * 3 * 8);
-  for (int index = 0; index < 2 * 3 * 8; ++index) {
-    source.data[index] = static_cast<std::uint8_t>(index * 37);
+  struct Case {
+    EtcFormat etc_format;
+    VkFormat format;
+    VkFormat srgb_format;
+  };
+  std::uint64_t handle = 10;
+  for (const Case& test :
+       {Case{EtcFormat::kEtc2Rgb8, VK_FORMAT_ETC2_R8G8B8_UNORM_BLOCK,
+             VK_FORMAT_ETC2_R8G8B8_SRGB_BLOCK},
+        Case{EtcFormat::kEtc2Rgba8, VK_FORMAT_ETC2_R8G8B8A8_UNORM_BLOCK,
+             VK_FORMAT_ETC2_R8G8B8A8_SRGB_BLOCK}}) {
+    SCOPED_TRACE(test.format);
+    const std::size_t bytes = 2 * 3 * EtcBlockBytes(test.etc_format);
+    const auto source = CreateSource(bytes);
+    for (std::size_t index = 0; index < bytes; ++index) {
+      source.data[index] = static_cast<std::uint8_t>(index * 37);
+    }
+    const auto image = CreateImage(6, 10, 1, 1, test.format);
+    EXPECT_EQ(last_image.format, VK_FORMAT_BC7_UNORM_BLOCK);
+    EXPECT_EQ(ViewFormat(image, test.srgb_format), VK_FORMAT_BC7_SRGB_BLOCK);
+    const auto command = Handle<VkCommandBuffer>(handle++);
+    Record(command, source, image, 6, 10);
+    emulation->PrepareSubmit(&command, 1);
+    std::vector<std::uint8_t> expected(2 * 3 * 16);
+    EtcDecodeJob job;
+    job.format = test.etc_format;
+    job.source = source.data;
+    job.source_bytes = bytes;
+    job.width = 6;
+    job.height = 10;
+    job.destination = expected.data();
+    job.destination_bytes = expected.size();
+    job.bc7 = true;
+    DecodeEtcJobs(&job, 1, 1);
+    ASSERT_TRUE(job.ok);
+    EXPECT_EQ(Output(command), expected);
   }
-  const auto image = CreateImage(6, 10, 1, 1, kOpaque);
-  EXPECT_EQ(last_image.format, VK_FORMAT_BC7_UNORM_BLOCK);
-  EXPECT_EQ(ViewFormat(image, VK_FORMAT_ETC2_R8G8B8_SRGB_BLOCK),
-            VK_FORMAT_BC7_SRGB_BLOCK);
-  const auto command = Handle<VkCommandBuffer>(10);
-  Record(command, source, image, 6, 10);
-  emulation->PrepareSubmit(&command, 1);
-  std::vector<std::uint8_t> expected(2 * 3 * 16);
-  EtcDecodeJob job;
-  job.source = source.data;
-  job.source_bytes = 2 * 3 * 8;
-  job.width = 6;
-  job.height = 10;
-  job.destination = expected.data();
-  job.destination_bytes = expected.size();
-  job.bc7 = true;
-  DecodeEtcJobs(&job, 1, 1);
-  ASSERT_TRUE(job.ok);
-  EXPECT_EQ(Output(command), expected);
 
-  const auto translucent = CreateImage(6, 10);
+  constexpr VkFormat kCutout = VK_FORMAT_ETC2_R8G8B8A1_UNORM_BLOCK;
+  const auto cutout = CreateImage(6, 10, 1, 1, kCutout);
   EXPECT_EQ(last_image.format, VK_FORMAT_R8G8B8A8_UNORM);
-  EXPECT_EQ(ViewFormat(translucent, VK_FORMAT_ETC2_R8G8B8A8_UNORM_BLOCK),
-            VK_FORMAT_R8G8B8A8_UNORM);
+  EXPECT_EQ(ViewFormat(cutout, kCutout), VK_FORMAT_R8G8B8A8_UNORM);
 }
 
-TEST_P(VulkanEtc2Test, ReplacesOnlyTheOpaqueTexturesOfADriverThatExpandsEtc2) {
+TEST_P(VulkanEtc2Test, ReplacesOnlyTheTexturesOfADriverThatExpandsEtc2) {
   constexpr VkFormat kOpaque = VK_FORMAT_ETC2_R8G8B8_SRGB_BLOCK;
   constexpr VkFormat kTranslucent = VK_FORMAT_ETC2_R8G8B8A8_SRGB_BLOCK;
+  constexpr VkFormat kCutout = VK_FORMAT_ETC2_R8G8B8A1_SRGB_BLOCK;
   Start(false, nullptr, true);
   CreateImage(8, 8, 1, 1, kOpaque);
   EXPECT_EQ(last_image.format, kOpaque);
@@ -515,8 +529,11 @@ TEST_P(VulkanEtc2Test, ReplacesOnlyTheOpaqueTexturesOfADriverThatExpandsEtc2) {
   EXPECT_EQ(last_image.format, VK_FORMAT_BC7_SRGB_BLOCK);
   EXPECT_EQ(ViewFormat(image, kOpaque), VK_FORMAT_BC7_SRGB_BLOCK);
   image = CreateImage(8, 8, 1, 1, kTranslucent);
-  EXPECT_EQ(last_image.format, kTranslucent);
-  EXPECT_EQ(ViewFormat(image, kTranslucent), kTranslucent);
+  EXPECT_EQ(last_image.format, VK_FORMAT_BC7_SRGB_BLOCK);
+  EXPECT_EQ(ViewFormat(image, kTranslucent), VK_FORMAT_BC7_SRGB_BLOCK);
+  image = CreateImage(8, 8, 1, 1, kCutout);
+  EXPECT_EQ(last_image.format, kCutout);
+  EXPECT_EQ(ViewFormat(image, kCutout), kCutout);
 
   Start(false, nullptr, false);
   CreateImage(8, 8, 1, 1, kOpaque);

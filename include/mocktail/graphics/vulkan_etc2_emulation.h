@@ -15,7 +15,7 @@ struct Etc2EmulatedFormat {
   bool bc7 = false;
 };
 
-// BC7 keeps opaque textures compressed. Takes "0" to turn it off.
+// BC7 keeps colour textures compressed. Takes "0" to turn it off.
 bool Bc7TexturesEnabled(const char* value);
 
 bool LookupEmulatedEtc2Format(VkFormat format, Etc2EmulatedFormat* out);

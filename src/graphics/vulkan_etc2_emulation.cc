@@ -195,7 +195,7 @@ std::unique_ptr<Etc2Bc7Cache> OpenBc7Cache() {
 struct HostDevice {
   VkDevice device = VK_NULL_HANDLE;
   // Some images are ours to decode: every ETC2 one with `decodes_all`, and the
-  // opaque ones with `bc7`.
+  // RGB8 and RGBA8 ones with `bc7`.
   bool emulated = false;
   bool decodes_all = false;
   bool bc7 = false;
@@ -294,7 +294,8 @@ bool StoresAsBc7(const HostDevice& dev, const VkImageCreateInfo& info,
   constexpr VkImageUsageFlags kUsage = VK_IMAGE_USAGE_SAMPLED_BIT |
                                        VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
                                        VK_IMAGE_USAGE_TRANSFER_DST_BIT;
-  return dev.bc7 && format == EtcFormat::kEtc2Rgb8 &&
+  return dev.bc7 &&
+         (format == EtcFormat::kEtc2Rgb8 || format == EtcFormat::kEtc2Rgba8) &&
          info.imageType == VK_IMAGE_TYPE_2D &&
          info.tiling == VK_IMAGE_TILING_OPTIMAL && (info.usage & ~kUsage) == 0 &&
          (info.flags & VK_IMAGE_CREATE_BLOCK_TEXEL_VIEW_COMPATIBLE_BIT) == 0;
@@ -813,7 +814,7 @@ void VulkanEtc2Emulation::RegisterDevice(
                  "decode to RGBA8/R16 host images\n");
   }
   if (dev->bc7) {
-    std::fprintf(stderr, "  [vulkan] opaque ETC2 textures are stored as BC7\n");
+    std::fprintf(stderr, "  [vulkan] ETC2 colour textures are stored as BC7\n");
   }
   std::lock_guard<std::shared_mutex> lock(state_->devices_mutex);
   if (dev->bc7 && state_->bc7_cache == nullptr) {
