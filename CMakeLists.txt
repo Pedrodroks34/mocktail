@@ -16,6 +16,13 @@ project(Mocktail
 include(GNUInstallDirs)
 find_package(Threads REQUIRED)
 
+# Reuses earlier compiles when ccache is installed. Turn off with
+# -DCMAKE_CXX_COMPILER_LAUNCHER=.
+find_program(MOCKTAIL_CCACHE ccache)
+if(MOCKTAIL_CCACHE AND NOT DEFINED CMAKE_CXX_COMPILER_LAUNCHER)
+  set(CMAKE_CXX_COMPILER_LAUNCHER "${MOCKTAIL_CCACHE}")
+endif()
+
 set(MOCKTAIL_BUILD_GIT_COMMIT "unknown")
 set(MOCKTAIL_BUILD_GIT_DIRTY "unknown")
 find_package(Git QUIET)
