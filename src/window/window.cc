@@ -25,6 +25,7 @@
 #include "mocktail/platform/sdl_application_metadata.h"
 #include "mocktail/platform/sdl_event_converter.h"
 #include "mocktail/platform/sdl_window_icon.h"
+#include "window/frame_time_log.h"
 #include "window/input_pump_pacer.h"
 #include "window/main_thread_command_gate.h"
 #include "window/roblox_fullscreen_menu_request_gate.h"
@@ -1530,6 +1531,24 @@ bool ReleaseCurrentOnThread() {
 }
 
 bool IsInitialised() { return g_state.initialised; }
+
+static const char* FrameEventName(std::uint32_t type) {
+  switch (type) {
+    case SDL_EVENT_WINDOW_FOCUS_GAINED:
+      return "focus_gained";
+    case SDL_EVENT_WINDOW_FOCUS_LOST:
+      return "focus_lost";
+    case SDL_EVENT_WINDOW_MINIMIZED:
+      return "minimized";
+    case SDL_EVENT_WINDOW_RESTORED:
+      return "restored";
+    case SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED:
+      return "resized";
+    default:
+      return nullptr;
+  }
+}
+
 bool HasPresentedFrame() { return g_real_swap_count.load() > 0; }
 
 void RecordFirstPresentTime(int present_count) {
@@ -1807,6 +1826,7 @@ bool SwapBuffers() {
               swap_count);
     }
   }
+  RecordFrameEvent("present");
   RecordFirstPresentTime(swap_count);
   present_scope.NotifyObserver(static_cast<uint64_t>(swap_count));
   ShowIfHidden();
@@ -1860,6 +1880,7 @@ void NoteVulkanPresent() {
               present_count);
     }
   }
+  RecordFrameEvent("present");
   RecordFirstPresentTime(present_count);
   present_scope.NotifyObserver(static_cast<uint64_t>(present_count));
   ShowIfHidden();
@@ -2322,6 +2343,9 @@ bool PumpEvents() {
       if (!ShouldIgnoreCloseRequest()) {
         g_state.quit_requested = true;
       }
+    }
+    if (const char* frame_event = FrameEventName(event.type)) {
+      RecordFrameEvent(frame_event);
     }
     if (event.type == SDL_EVENT_WINDOW_FOCUS_LOST &&
         g_text_input_owner != nullptr) {
