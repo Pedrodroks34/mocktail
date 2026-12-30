@@ -1,8 +1,10 @@
 #include "runtime/performance_policy.h"
 
 #include <gtest/gtest.h>
+#include <sched.h>
 
 #define JSON_NOEXCEPTION 1
+#include <fstream>
 #include <nlohmann/json.hpp>
 #include <string>
 
@@ -61,6 +63,37 @@ TEST(PerformancePolicyTest, MakesEveryPhysicalCoreAvailableToThroughputMode) {
   EXPECT_EQ(CalculateThroughputWorkerCount(32), 32);
 }
 
+TEST(PerformancePolicyTest, CountsSmtSiblingsOnceWithinTheAffinityMask) {
+  cpu_set_t original;
+  ASSERT_EQ(sched_getaffinity(0, sizeof(original), &original), 0);
+  const int all = DetectAvailablePhysicalCoreCount();
+  EXPECT_GE(all, 1);
+  EXPECT_LE(all, CPU_COUNT(&original));
+
+  int first = 0;
+  while (!CPU_ISSET(first, &original)) ++first;
+  std::ifstream siblings("/sys/devices/system/cpu/cpu" +
+                         std::to_string(first) +
+                         "/topology/thread_siblings_list");
+  int cpu = 0;
+  char separator = 0;
+  cpu_set_t core;
+  CPU_ZERO(&core);
+  while (siblings >> cpu) {
+    CPU_SET(cpu, &core);
+    // A range such as "0-1" also names its last CPU.
+    if (!(siblings >> separator)) break;
+  }
+  CPU_AND(&core, &core, &original);
+  if (CPU_COUNT(&core) < 2) {
+    GTEST_SKIP() << "no SMT siblings available";
+  }
+  ASSERT_EQ(sched_setaffinity(0, sizeof(core), &core), 0);
+  const int one_core = DetectAvailablePhysicalCoreCount();
+  ASSERT_EQ(sched_setaffinity(0, sizeof(original), &original), 0);
+  EXPECT_EQ(one_core, 1);
+}
+
 TEST(PerformancePolicyTest, ParsesOptionalMemoryLimitInMebibytes) {
   const PerformancePolicy disabled = ParsePerformancePolicy("0", "0");
   EXPECT_TRUE(disabled.memory_limit_valid);
@@ -115,6 +148,18 @@ TEST(PerformancePolicyTest, SizesFullMultithreadingFromPhysicalCoreCount) {
   EXPECT_EQ(parsed.at("FFlagGcInParallelWithRenderPrepare3"), "True");
   EXPECT_FALSE(parsed.contains("FIntTaskSchedulerAutoThreadLimit"));
   EXPECT_FALSE(parsed.contains("FFlagTaskSchedulerLimitTargetFpsTo2402"));
+}
+
+TEST(PerformancePolicyTest, MultithreadedRenderingKeepsDesktopImageQuality) {
+  std::string merged;
+  std::string error;
+  ASSERT_TRUE(MergePerformanceClientSettingsOverrides({true, 14}, "{}", &merged,
+                                                      &error))
+      << error;
+  const auto parsed = nlohmann::json::parse(merged);
+  EXPECT_FALSE(parsed.contains("FIntRenderTextureMipBias"));
+  EXPECT_FALSE(parsed.contains("FIntRenderTextureTotalBudgetMB"));
+  EXPECT_FALSE(parsed.contains("FFlagRenderEnableLowEndLOD"));
 }
 
 TEST(PerformancePolicyTest, AcceptsIdenticalExplicitModeValues) {

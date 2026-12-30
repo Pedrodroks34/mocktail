@@ -341,12 +341,6 @@ bool ApplyGraphicsLaunchPolicy(const RuntimeConfig& config,
                     UsesCpuTextureOptions() ? "false" : "true", error)) {
       return false;
     }
-    // Low FRM only on Intel-only machines. Hybrid NVIDIA/AMD laptops should
-    // keep the desktop quality default on the discrete GPU.
-    if (gpus.intel && !gpus.nvidia && !gpus.amd &&
-        !SetDefault("MOCKTAIL_GRAPHICS_QUALITY", "1", error)) {
-      return false;
-    }
   }
   return true;
 }
